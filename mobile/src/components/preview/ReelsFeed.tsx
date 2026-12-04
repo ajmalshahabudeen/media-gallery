@@ -12,26 +12,32 @@ import {
   Platform,
 } from "react-native";
 import { useNavigation, useFocusEffect, useRouter, type Href } from "expo-router";
-import { ChevronLeft, Clapperboard, RefreshCw } from "lucide-react-native";
+import { ChevronLeft, Clapperboard, Flame, RefreshCw, Search, X } from "lucide-react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { apiFetch } from "../../lib/api";
 import { applyFolderFilter } from "../../lib/folder-filter";
+import type { ReelProviderId } from "../../lib/reel-providers";
 import { useMobileStore, type MediaFile } from "../../store/useMobileStore";
 import { ReelItem, type ReelItemData } from "./ReelItem";
 import { FilePreviewModal } from "./FilePreviewModal";
 import { SaveFolderSheet, SaveToastBanner } from "./SaveFolderSheet";
+import { RedgifsSearchModal, type RedgifsSearchMode } from "../RedgifsSearchModal";
 import { instagramTabBarStyle } from "../tab-bar-style";
 
 type ReelsFilter = "all" | "favorites";
+type RedgifsFeedMode = "trending" | "top7" | "favorites";
 
 interface ReelsResponse {
   videos: ReelItemData[];
   total: number;
+  page?: number;
+  pages?: number;
   hasMore: boolean;
-  filter: string;
+  filter?: string;
 }
 
 interface ReelsFeedProps {
+  source?: ReelProviderId;
   initialVideos?: ReelItemData[];
   initialIndex?: number;
   scopedTitle?: string;
@@ -41,12 +47,14 @@ interface ReelsFeedProps {
 const WINDOW = Dimensions.get("window");
 
 export function ReelsFeed({
+  source = "local",
   initialVideos,
   initialIndex = 0,
   scopedTitle,
   onCloseScoped,
 }: ReelsFeedProps = {}) {
   const isScoped = Array.isArray(initialVideos);
+  const isRedgifs = !isScoped && source === "redgifs";
   const router = useRouter();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
@@ -64,6 +72,11 @@ export function ReelsFeed({
 
   const listRef = useRef<FlatList<ReelItemData>>(null);
   const [filter, setFilter] = useState<ReelsFilter>("all");
+  const [redgifsMode, setRedgifsMode] = useState<RedgifsFeedMode>("trending");
+  const [redgifsSearchQuery, setRedgifsSearchQuery] = useState("");
+  const [redgifsSearchMode, setRedgifsSearchMode] = useState<RedgifsSearchMode>("gifs");
+  const [redgifsSearchOpen, setRedgifsSearchOpen] = useState(false);
+  const [redgifsPage, setRedgifsPage] = useState(1);
   const [videos, setVideos] = useState<ReelItemData[]>(() => initialVideos || []);
   const [activeIndex, setActiveIndex] = useState(initialIndex);
   const [isLoading, setIsLoading] = useState(!isScoped);
@@ -97,10 +110,21 @@ export function ReelsFeed({
   const savedFolderMap = useRef(new Map<string, string[]>());
   const loadingMoreLock = useRef(false);
   const filterRef = useRef<ReelsFilter>(filter);
+  const redgifsModeRef = useRef<RedgifsFeedMode>(redgifsMode);
+  const redgifsPageRef = useRef(1);
+  const redgifsSearchRef = useRef({ query: redgifsSearchQuery, mode: redgifsSearchMode });
 
   useEffect(() => {
     filterRef.current = filter;
   }, [filter]);
+
+  useEffect(() => {
+    redgifsModeRef.current = redgifsMode;
+  }, [redgifsMode]);
+
+  useEffect(() => {
+    redgifsSearchRef.current = { query: redgifsSearchQuery, mode: redgifsSearchMode };
+  }, [redgifsSearchQuery, redgifsSearchMode]);
 
   const setTabBarHidden = useMobileStore((s) => s.setTabBarHidden);
 
@@ -222,6 +246,89 @@ export function ReelsFeed({
     []
   );
 
+  const loadRedgifs = useCallback(
+    async (opts: {
+      mode: RedgifsFeedMode;
+      searchQuery?: string;
+      searchMode?: RedgifsSearchMode;
+      page?: number;
+      append?: boolean;
+    }) => {
+      const {
+        mode: m,
+        searchQuery: q = "",
+        searchMode: sm = "gifs",
+        page = 1,
+        append = false,
+      } = opts;
+      if (append) {
+        if (loadingMoreLock.current) return;
+        loadingMoreLock.current = true;
+        setIsLoadingMore(true);
+      } else {
+        setIsLoading(true);
+        setError(null);
+      }
+
+      try {
+        const trimmedQ = q.trim();
+        const endpoint =
+          trimmedQ.length > 0
+            ? `/api/redgifs/search?q=${encodeURIComponent(trimmedQ)}&mode=${encodeURIComponent(
+                sm
+              )}&order=${m === "top7" ? "top7" : "trending"}&page=${page}&limit=30`
+            : `/api/redgifs/feed?mode=${encodeURIComponent(m)}&page=${page}&limit=30`;
+
+        const res = await apiFetch(endpoint);
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error || `Failed to load RedGifs (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as ReelsResponse;
+
+        const mapped = (data.videos || []).map((v) => {
+          const savedIds = savedFolderMap.current.get(v.path) ?? v.savedFolderIds ?? [];
+          return {
+            ...v,
+            type: "video" as const,
+            source: "redgifs" as const,
+            provider: "redgifs" as const,
+            isAdult: true,
+            isFavorite: favoritePaths.current.has(v.path) || !!v.isFavorite,
+            isSaved: savedIds.length > 0 || !!v.isSaved,
+            savedFolderIds: savedIds,
+          };
+        });
+
+        setVideos((prev) => (append ? [...prev, ...mapped] : mapped));
+        setHasMore(!!data.hasMore);
+        setTotal(data.total || mapped.length);
+        setRedgifsPage(page);
+        redgifsPageRef.current = page;
+        if (!append) {
+          setActiveIndex(0);
+          requestAnimationFrame(() => {
+            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+          });
+        }
+      } catch (err) {
+        if (!append) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Could not load RedGifs feed. Check Adult Settings or server connection."
+          );
+          setVideos([]);
+        }
+      } finally {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+        loadingMoreLock.current = false;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     if (isScoped) {
       const next = (initialVideos || []).map((v) => {
@@ -247,19 +354,51 @@ export function ReelsFeed({
       }
       return;
     }
+    if (isRedgifs) {
+      void loadRedgifs({
+        mode: redgifsMode,
+        searchQuery: redgifsSearchQuery,
+        searchMode: redgifsSearchMode,
+        page: 1,
+      });
+      return;
+    }
     void loadReels({ filter, reshuffle: false });
-  }, [isScoped, initialVideos, initialIndex, filter, folderFilterEnabled, selectedFolders, loadReels]);
+  }, [
+    isScoped,
+    isRedgifs,
+    initialVideos,
+    initialIndex,
+    filter,
+    redgifsMode,
+    redgifsSearchQuery,
+    redgifsSearchMode,
+    folderFilterEnabled,
+    selectedFolders,
+    loadReels,
+    loadRedgifs,
+  ]);
 
   // Prefetch near end
   useEffect(() => {
     if (isScoped || !hasMore || isLoadingMore || isLoading) return;
     if (activeIndex < videos.length - 4) return;
+    if (isRedgifs) {
+      void loadRedgifs({
+        mode: redgifsModeRef.current,
+        searchQuery: redgifsSearchRef.current.query,
+        searchMode: redgifsSearchRef.current.mode,
+        page: redgifsPageRef.current + 1,
+        append: true,
+      });
+      return;
+    }
     void loadReels({
       filter: filterRef.current,
       offset: videos.length,
       append: true,
     });
-  }, [isScoped, activeIndex, videos.length, hasMore, isLoadingMore, isLoading, loadReels]);
+  }, [isScoped, isRedgifs, activeIndex, videos.length, hasMore, isLoadingMore, isLoading, loadReels, loadRedgifs]);
 
   const onViewableItemsChanged = useRef(
     ({ viewableItems }: { viewableItems: ViewToken[] }) => {
@@ -296,18 +435,26 @@ export function ReelsFeed({
     }
   };
 
+  const toMediaFile = (reel: ReelItemData): MediaFile => ({
+    id: reel.id,
+    name: reel.name,
+    path: reel.path,
+    folder: reel.folder,
+    size: reel.size,
+    extension: reel.extension,
+    type: "video",
+    mimeType: reel.mimeType || "video/mp4",
+    modifiedAt: reel.modifiedAt,
+    source: reel.source,
+    provider: reel.provider,
+    isAdult: reel.isAdult,
+    thumbnailUrl: reel.thumbnailUrl,
+    remoteUrl: reel.remoteUrl,
+    metadataJson: reel.metadataJson,
+  });
+
   const handleToggleFavorite = async (reel: ReelItemData) => {
-    const file: MediaFile = {
-      id: reel.id,
-      name: reel.name,
-      path: reel.path,
-      folder: reel.folder,
-      size: reel.size,
-      extension: reel.extension,
-      type: "video",
-      mimeType: reel.mimeType || "video/mp4",
-      modifiedAt: reel.modifiedAt,
-    };
+    const file = toMediaFile(reel);
 
     setVideos((prev) =>
       prev.map((v) =>
@@ -322,22 +469,13 @@ export function ReelsFeed({
           v.path === reel.path ? { ...v, isFavorite: !!reel.isFavorite } : v
         )
       );
-    } else if (filter === "favorites" && reel.isFavorite) {
+    } else if (
+      ((!isRedgifs && filter === "favorites") || (isRedgifs && redgifsMode === "favorites")) &&
+      reel.isFavorite
+    ) {
       setVideos((prev) => prev.filter((v) => v.path !== reel.path));
     }
   };
-
-  const toMediaFile = (reel: ReelItemData): MediaFile => ({
-    id: reel.id,
-    name: reel.name,
-    path: reel.path,
-    folder: reel.folder,
-    size: reel.size,
-    extension: reel.extension,
-    type: "video",
-    mimeType: reel.mimeType || "video/mp4",
-    modifiedAt: reel.modifiedAt,
-  });
 
   const handleOpenInGallery = (reel: ReelItemData) => {
     setPreviewFile(toMediaFile(reel));
@@ -453,6 +591,72 @@ export function ReelsFeed({
                 {scopedTitle || "Saved"}
               </Text>
             </TouchableOpacity>
+          ) : isRedgifs ? (
+            <View style={styles.segment}>
+              <TouchableOpacity
+                onPress={() => {
+                  setRedgifsSearchQuery("");
+                  setRedgifsMode("trending");
+                  setChromeVisible(true);
+                }}
+                style={[
+                  styles.segmentBtn,
+                  !redgifsSearchQuery && redgifsMode === "trending" && styles.segmentBtnActive,
+                ]}
+                activeOpacity={0.85}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    !redgifsSearchQuery && redgifsMode === "trending" && styles.segmentTextActive,
+                  ]}
+                >
+                  Trending
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  setRedgifsSearchQuery("");
+                  setRedgifsMode("top7");
+                  setChromeVisible(true);
+                }}
+                style={[
+                  styles.segmentBtn,
+                  !redgifsSearchQuery && redgifsMode === "top7" && styles.segmentBtnActive,
+                ]}
+                activeOpacity={0.85}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    !redgifsSearchQuery && redgifsMode === "top7" && styles.segmentTextActive,
+                  ]}
+                >
+                  Top
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  setRedgifsSearchQuery("");
+                  setRedgifsMode("favorites");
+                  setChromeVisible(true);
+                }}
+                style={[
+                  styles.segmentBtn,
+                  !redgifsSearchQuery && redgifsMode === "favorites" && styles.segmentBtnActive,
+                ]}
+                activeOpacity={0.85}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    !redgifsSearchQuery && redgifsMode === "favorites" && styles.segmentTextActive,
+                  ]}
+                >
+                  Liked
+                </Text>
+              </TouchableOpacity>
+            </View>
           ) : (
             <View style={styles.segment}>
               <TouchableOpacity
@@ -495,14 +699,47 @@ export function ReelsFeed({
                 {Math.min(activeIndex + 1, total)}/{total}
               </Text>
             ) : null}
+            {isRedgifs ? (
+              <View style={styles.shuffleBtn}>
+                <TouchableOpacity
+                  style={styles.searchPillMain}
+                  onPress={() => setRedgifsSearchOpen(true)}
+                  activeOpacity={0.85}
+                >
+                  <Search size={14} color="#f43f5e" />
+                  <Text style={styles.shuffleText} numberOfLines={1}>
+                    {redgifsSearchQuery ? redgifsSearchQuery : "Search"}
+                  </Text>
+                </TouchableOpacity>
+                {redgifsSearchQuery ? (
+                  <TouchableOpacity
+                    onPress={() => setRedgifsSearchQuery("")}
+                    hitSlop={8}
+                  >
+                    <X size={12} color="#a3a3a3" />
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            ) : null}
             {!isScoped ? (
               <TouchableOpacity
                 style={styles.shuffleBtn}
-                onPress={() => void loadReels({ filter, reshuffle: true })}
+                onPress={() => {
+                  if (isRedgifs) {
+                    void loadRedgifs({
+                      mode: redgifsMode,
+                      searchQuery: redgifsSearchQuery,
+                      searchMode: redgifsSearchMode,
+                      page: 1,
+                    });
+                  } else {
+                    void loadReels({ filter, reshuffle: true });
+                  }
+                }}
                 activeOpacity={0.85}
               >
                 <RefreshCw size={14} color="#fff" />
-                <Text style={styles.shuffleText}>Shuffle</Text>
+                {!isRedgifs ? <Text style={styles.shuffleText}>Shuffle</Text> : null}
               </TouchableOpacity>
             ) : null}
           </View>
@@ -511,22 +748,38 @@ export function ReelsFeed({
 
       {isLoading ? (
         <View style={styles.center}>
-          <ActivityIndicator size="large" color="#fff" />
-          <Text style={styles.loadingText}>Loading reels…</Text>
+          <ActivityIndicator size="large" color={isRedgifs ? "#f43f5e" : "#fff"} />
+          <Text style={styles.loadingText}>
+            {isRedgifs ? "Loading RedGifs…" : "Loading reels…"}
+          </Text>
         </View>
       ) : null}
 
       {!isLoading && videos.length === 0 ? (
         <View style={styles.center}>
           <View style={styles.emptyIcon}>
-            <Clapperboard size={48} color="rgba(255,255,255,0.5)" />
+            {isRedgifs ? (
+              <Flame size={48} color="#f43f5e" />
+            ) : (
+              <Clapperboard size={48} color="rgba(255,255,255,0.5)" />
+            )}
           </View>
           <Text style={styles.emptyTitle}>
-            {filter === "favorites" ? "No favorite videos yet" : "No videos found"}
+            {isRedgifs
+              ? redgifsMode === "favorites"
+                ? "No liked RedGifs yet"
+                : "No RedGifs videos found"
+              : filter === "favorites"
+              ? "No favorite videos yet"
+              : "No videos found"}
           </Text>
           <Text style={styles.emptyBody}>
             {error ||
-              (folderFilterEnabled && selectedFolders.length > 0
+              (isRedgifs
+                ? redgifsMode === "favorites"
+                  ? "Tap Like on any RedGifs video to see it here."
+                  : "Verify RedGifs connection in Settings or try another search."
+                : folderFilterEnabled && selectedFolders.length > 0
                 ? "No videos in the selected folders. Change the folder filter in Gallery options."
                 : filter === "favorites"
                 ? "Like videos from All reels or the gallery to see them here."
@@ -534,7 +787,18 @@ export function ReelsFeed({
           </Text>
           <TouchableOpacity
             style={styles.retryBtn}
-            onPress={() => void loadReels({ filter, reshuffle: true })}
+            onPress={() => {
+              if (isRedgifs) {
+                void loadRedgifs({
+                  mode: redgifsMode,
+                  searchQuery: redgifsSearchQuery,
+                  searchMode: redgifsSearchMode,
+                  page: 1,
+                });
+              } else {
+                void loadReels({ filter, reshuffle: true });
+              }
+            }}
           >
             <RefreshCw size={16} color="#000000" />
             <Text style={styles.retryText}>Retry</Text>
@@ -600,6 +864,18 @@ export function ReelsFeed({
           setSaveSheetFile(null);
           setSaveSheetFromToast(false);
         }}
+      />
+
+      <RedgifsSearchModal
+        visible={redgifsSearchOpen}
+        initialQuery={redgifsSearchQuery}
+        initialMode={redgifsSearchMode}
+        onApply={(q, m) => {
+          setRedgifsSearchQuery(q);
+          setRedgifsSearchMode(m);
+          setChromeVisible(true);
+        }}
+        onClose={() => setRedgifsSearchOpen(false)}
       />
     </View>
   );
@@ -674,6 +950,12 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: 12,
     fontWeight: "600",
+    maxWidth: 110,
+  },
+  searchPillMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   scopedBackBtn: {
     flexDirection: "row",

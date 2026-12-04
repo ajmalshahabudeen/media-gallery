@@ -57,6 +57,7 @@ interface AdminUser {
   role?: string | null;
   banned?: boolean | null;
   banReason?: string | null;
+  adultAccess?: "inherit" | "allowed" | "blocked" | string | null;
   createdAt: string;
   _count?: {
     mediaFolders: number;
@@ -77,6 +78,7 @@ export default function AdminUsersPage() {
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
   const [isEditRoleOpen, setIsEditRoleOpen] = useState(false);
   const [isBanModalOpen, setIsBanModalOpen] = useState(false);
+  const [isAdultAccessOpen, setIsAdultAccessOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
 
   // Form states
@@ -87,6 +89,7 @@ export default function AdminUsersPage() {
     role: "user",
   });
   const [newRole, setNewRole] = useState("user");
+  const [newAdultAccess, setNewAdultAccess] = useState<"inherit" | "allowed" | "blocked">("inherit");
   const [banReason, setBanReason] = useState("");
   const [actionLoading, setActionLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -156,6 +159,30 @@ export default function AdminUsersPage() {
 
       if (res.ok) {
         setIsEditRoleOpen(false);
+        fetchUsers();
+      }
+    } catch {
+      // Ignore update error
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleUpdateAdultAccess = async () => {
+    if (!selectedUser) return;
+    setActionLoading(true);
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userId: selectedUser.id,
+          adultAccess: newAdultAccess,
+        }),
+      });
+
+      if (res.ok) {
+        setIsAdultAccessOpen(false);
         fetchUsers();
       }
     } catch {
@@ -324,6 +351,7 @@ export default function AdminUsersPage() {
                 <TableHead className="w-64">User</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead>Adult Access</TableHead>
                 <TableHead>Library Folders</TableHead>
                 <TableHead>Joined Date</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
@@ -332,14 +360,14 @@ export default function AdminUsersPage() {
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="text-center py-12 text-muted-foreground">
+                  <TableCell colSpan={7} className="text-center py-12 text-muted-foreground">
                     <RefreshCw className="size-6 animate-spin mx-auto mb-2 text-primary" />
                     <span>Loading users data...</span>
                   </TableCell>
                 </TableRow>
               ) : filteredUsers.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="text-center py-12 text-muted-foreground">
+                  <TableCell colSpan={7} className="text-center py-12 text-muted-foreground">
                     No matching users found.
                   </TableCell>
                 </TableRow>
@@ -391,6 +419,22 @@ export default function AdminUsersPage() {
                     </TableCell>
 
                     <TableCell>
+                      {user.adultAccess === "blocked" ? (
+                        <Badge variant="destructive" className="text-[10px]">
+                          Blocked
+                        </Badge>
+                      ) : user.adultAccess === "allowed" ? (
+                        <Badge className="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 text-[10px]">
+                          Allowed
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className="text-[10px] text-muted-foreground font-normal">
+                          Inherit
+                        </Badge>
+                      )}
+                    </TableCell>
+
+                    <TableCell>
                       <div className="flex items-center gap-1.5 text-xs text-muted-foreground font-mono">
                         <Folder className="size-3.5 text-primary" />
                         <span>{user._count?.mediaFolders || 0} folders</span>
@@ -419,6 +463,22 @@ export default function AdminUsersPage() {
                           >
                             <ShieldAlert className="size-3.5" />
                             <span>Change Role</span>
+                          </DropdownMenuItem>
+
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setSelectedUser(user);
+                              setNewAdultAccess(
+                                user.adultAccess === "allowed" || user.adultAccess === "blocked"
+                                  ? user.adultAccess
+                                  : "inherit"
+                              );
+                              setIsAdultAccessOpen(true);
+                            }}
+                            className="gap-2 text-xs"
+                          >
+                            <Shield className="size-3.5" />
+                            <span>Adult Access</span>
                           </DropdownMenuItem>
 
                           <DropdownMenuItem
@@ -612,6 +672,47 @@ export default function AdminUsersPage() {
                 : selectedUser?.banned
                 ? "Confirm Unban"
                 : "Confirm Ban"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Adult Access Override Modal */}
+      <Dialog open={isAdultAccessOpen} onOpenChange={setIsAdultAccessOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Adult Access Override</DialogTitle>
+            <DialogDescription className="text-xs">
+              Control adult features permission for {selectedUser?.name}. Global Adult Control must still be enabled by Admin.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-3 py-2">
+            <Select
+              value={newAdultAccess}
+              onValueChange={(val) => {
+                if (val === "inherit" || val === "allowed" || val === "blocked") {
+                  setNewAdultAccess(val);
+                }
+              }}
+            >
+              <SelectTrigger className="h-9 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="inherit">Inherit Global Policy</SelectItem>
+                <SelectItem value="allowed">Allow (When Global Enabled)</SelectItem>
+                <SelectItem value="blocked">Strictly Blocked</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setIsAdultAccessOpen(false)}>
+              Cancel
+            </Button>
+            <Button size="sm" onClick={handleUpdateAdultAccess} disabled={actionLoading}>
+              {actionLoading ? "Saving..." : "Save Policy"}
             </Button>
           </DialogFooter>
         </DialogContent>

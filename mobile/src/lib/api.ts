@@ -1,4 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { getCachedRedgifsToken } from "./redgifs-auth";
 
 export const DEFAULT_SERVER_URL = "http://192.168.1.101:38479";
 export const STORAGE_KEY_SERVER_URL = "media_gallery_server_url";
@@ -115,6 +116,13 @@ export async function apiFetch(
     headers.Cookie = `better-auth.session_token=${token}`;
   }
 
+  if (url.includes("/api/redgifs") && !headers["X-Redgifs-Token"]) {
+    const redgifsToken = getCachedRedgifsToken();
+    if (redgifsToken) {
+      headers["X-Redgifs-Token"] = redgifsToken;
+    }
+  }
+
   const response = await fetch(url, {
     ...options,
     headers,
@@ -186,6 +194,41 @@ export function buildThumbnailUrl(baseUrl: string, filePath: string, token?: str
     url += `&token=${encodeURIComponent(t)}`;
   }
   return url;
+}
+
+export function buildRedgifsStreamUrl(
+  baseUrl: string,
+  remoteUrl: string,
+  token?: string | null
+): string {
+  const t = token !== undefined ? token : cachedSessionToken;
+  let url = `${baseUrl.replace(/\/+$/, "")}/api/redgifs/stream?url=${encodeURIComponent(remoteUrl)}`;
+  if (t) {
+    url += `&token=${encodeURIComponent(t)}`;
+  }
+  return url;
+}
+
+export function resolveMediaFileUrl(
+  baseUrl: string,
+  file: { path: string; source?: string; remoteUrl?: string | null },
+  token?: string | null
+): string {
+  if (file.source === "redgifs" && file.remoteUrl) {
+    return buildRedgifsStreamUrl(baseUrl, file.remoteUrl, token);
+  }
+  return buildMediaFileUrl(baseUrl, file.path, token);
+}
+
+export function resolveMediaThumbnailUrl(
+  baseUrl: string,
+  file: { path: string; source?: string; thumbnailUrl?: string | null },
+  token?: string | null
+): string {
+  if (file.source === "redgifs" && file.thumbnailUrl) {
+    return buildRedgifsStreamUrl(baseUrl, file.thumbnailUrl, token);
+  }
+  return buildThumbnailUrl(baseUrl, file.path, token);
 }
 
 /** Parse Better Auth / API error JSON into a human message. */

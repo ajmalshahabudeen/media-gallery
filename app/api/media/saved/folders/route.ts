@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getUserSession } from "@/lib/auth-utils";
+import { resolveAllowedAdultProvidersForRequest } from "@/lib/adult-control";
 import { prisma } from "@/lib/prisma";
 import {
   ensureDefaultSaveFolder,
@@ -16,7 +17,13 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const state = await getSavedStateForUser(session.user.id);
+    const allowedAdultProviders = await resolveAllowedAdultProvidersForRequest(
+      request,
+      session.user.id
+    );
+    const state = await getSavedStateForUser(session.user.id, null, {
+      allowedAdultProviders,
+    });
     return NextResponse.json({
       defaultFolderId: state.defaultFolderId,
       folders: state.folders,
@@ -78,7 +85,11 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const state = await getSavedStateForUser(userId);
+    const allowedAdultProviders = await resolveAllowedAdultProvidersForRequest(
+      request,
+      userId
+    );
+    const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
     const createdDto = state.folders.find((f) => f.id === created.id) || null;
 
     return NextResponse.json(

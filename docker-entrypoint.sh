@@ -14,6 +14,11 @@ if [ -f /app/scripts/preview_generator.py ]; then
   python3 /app/scripts/preview_generator.py --daemon &
 fi
 
+echo "==> Starting scrazzz/redgifs service..."
+if [ -f /app/scripts/redgifs_service.py ]; then
+  python3 /app/scripts/redgifs_service.py --host 127.0.0.1 --port 38480 &
+fi
+
 echo "==> Launching Server Gallery on 0.0.0.0:${PORT:-38479}..."
 # next-server must be PID 1 so an OOM kill restarts the container
 # instead of leaving a wrapper alive with a zombie child.

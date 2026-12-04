@@ -28,7 +28,7 @@ import {
   Play,
 } from "lucide-react-native";
 import { MediaFile, useMobileStore } from "../../store/useMobileStore";
-import { buildMediaFileUrl, buildThumbnailUrl } from "../../lib/api";
+import { resolveMediaFileUrl, resolveMediaThumbnailUrl } from "../../lib/api";
 import { VideoPlayerView } from "./VideoPlayerView";
 import { AudioPlayerView } from "./AudioPlayerView";
 import { ImageViewerView } from "./ImageViewerView";
@@ -75,7 +75,7 @@ function UpNextRow({
   onPress: () => void;
 }) {
   const { serverUrl, sessionToken } = useMobileStore();
-  const thumb = visible ? buildThumbnailUrl(serverUrl, item.path, sessionToken) : null;
+  const thumb = visible ? resolveMediaThumbnailUrl(serverUrl, item, sessionToken) : null;
 
   return (
     <TouchableOpacity style={styles.upNextRow} onPress={onPress} activeOpacity={0.75}>
@@ -123,7 +123,7 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
 
   const active = current || file;
   const isFavorite = active ? favorites.some((f) => f.path === active.path) : false;
-  const mediaUrl = active ? buildMediaFileUrl(serverUrl, active.path, sessionToken) : "";
+  const mediaUrl = active ? resolveMediaFileUrl(serverUrl, active, sessionToken) : "";
 
   useEffect(() => {
     if (active) logMediaView(active.path);
@@ -306,7 +306,7 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
                 <View style={{ width: SCREEN_WIDTH, flex: 1 }}>
                   <ImageViewerView
                     key={item.path}
-                    uri={buildMediaFileUrl(serverUrl, item.path, sessionToken)}
+                    uri={resolveMediaFileUrl(serverUrl, item, sessionToken)}
                   />
                 </View>
               )}
@@ -328,7 +328,7 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
                   if (neighbors.next) handleSelectNext(neighbors.next);
                 }}
                 playlist={videoSource.map((item) => ({
-                  uri: buildMediaFileUrl(serverUrl, item.path, sessionToken),
+                  uri: resolveMediaFileUrl(serverUrl, item, sessionToken),
                   title: item.name,
                 }))}
                 playlistIndex={Math.max(

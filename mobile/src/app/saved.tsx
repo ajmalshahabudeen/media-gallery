@@ -27,11 +27,12 @@ import {
   Trash2,
   X,
 } from "lucide-react-native";
-import { buildThumbnailUrl } from "../lib/api";
+import { buildThumbnailUrl, resolveMediaThumbnailUrl } from "../lib/api";
 import {
   useMobileStore,
   type MediaFile,
   type SaveFolderItem,
+  type SavePreviewItem,
   type SavedMediaItem,
 } from "../store/useMobileStore";
 import { ReelsFeed } from "../components/preview/ReelsFeed";
@@ -48,10 +49,12 @@ const REEL_TILE_SIZE = (SCREEN_WIDTH - REEL_TILE_GAP * 2) / 3;
 
 function FolderCollage({
   paths,
+  previewItems,
   serverUrl,
   sessionToken,
 }: {
   paths: string[];
+  previewItems?: SavePreviewItem[];
   serverUrl: string;
   sessionToken: string | null;
 }) {
@@ -66,12 +69,18 @@ function FolderCollage({
   return (
     <View style={styles.collageGrid}>
       {cells.map((idx) => {
-        const p = paths[idx];
+        const preview = previewItems?.[idx];
+        const p = preview?.path ?? paths[idx];
+        const uri = p
+          ? preview
+            ? resolveMediaThumbnailUrl(serverUrl, preview, sessionToken)
+            : buildThumbnailUrl(serverUrl, p, sessionToken)
+          : null;
         return (
           <View key={idx} style={styles.collageCell}>
-            {p ? (
+            {uri ? (
               <Image
-                source={{ uri: buildThumbnailUrl(serverUrl, p, sessionToken) }}
+                source={{ uri }}
                 style={styles.collageImg}
                 contentFit="cover"
               />
@@ -133,6 +142,13 @@ export default function SavedScreen() {
       isDefault: false,
       itemCount: savedMedia.length,
       previewPaths: savedMedia.slice(0, 4).map((m) => m.path),
+      previewItems: savedMedia.slice(0, 4).map((m) => ({
+        path: m.path,
+        source: m.source || "local",
+        provider: m.provider ?? null,
+        isAdult: !!m.isAdult,
+        thumbnailUrl: m.thumbnailUrl ?? null,
+      })),
       createdAt: "",
       updatedAt: "",
     }),
@@ -329,6 +345,7 @@ export default function SavedScreen() {
                 <View style={styles.collageBox}>
                   <FolderCollage
                     paths={item.previewPaths}
+                    previewItems={item.previewItems}
                     serverUrl={serverUrl}
                     sessionToken={sessionToken}
                   />
@@ -395,7 +412,7 @@ export default function SavedScreen() {
               activeOpacity={0.85}
             >
               <Image
-                source={{ uri: buildThumbnailUrl(serverUrl, item.path, sessionToken) }}
+                source={{ uri: resolveMediaThumbnailUrl(serverUrl, item, sessionToken) }}
                 style={styles.reelTileImg}
                 contentFit="cover"
               />

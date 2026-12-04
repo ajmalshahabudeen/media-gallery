@@ -24,11 +24,17 @@ import {
   LayoutGrid,
   Newspaper,
   Lock,
+  ShieldAlert,
+  Flame,
+  LogIn,
+  KeyRound,
 } from "lucide-react-native";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useMobileStore } from "../../store/useMobileStore";
 import { ServerConfigModal } from "../../components/ServerConfigModal";
 import { MediaUploadSheet } from "../../components/MediaUploadSheet";
+import { RedgifsLoginModal } from "../../components/RedgifsLoginModal";
+import { beginExternalActivity, endExternalActivity } from "../../components/AppLockGate";
 import { canUseDeviceLock, promptDeviceLock } from "../../lib/app-lock";
 
 export default function SettingsScreen() {
@@ -46,13 +52,30 @@ export default function SettingsScreen() {
     setGalleryLayout,
     appLockEnabled,
     setAppLockEnabled,
+    adultPolicy,
+    adultContentEnabled,
+    enabledAdultProviders,
+    redgifsSession,
+    fetchAdultPolicy,
+    setAdultContentEnabled,
+    setAdultProviderEnabled,
+    connectRedgifsGuest,
+    disconnectRedgifs,
   } = useMobileStore();
 
   const [folderInput, setFolderInput] = useState("");
   const [adding, setAdding] = useState(false);
   const [showServerModal, setShowServerModal] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
+  const [showRedgifsLogin, setShowRedgifsLogin] = useState(false);
   const [lockBusy, setLockBusy] = useState(false);
+  const [adultBusy, setAdultBusy] = useState(false);
+
+  useFocusEffect(
+    React.useCallback(() => {
+      void fetchAdultPolicy();
+    }, [fetchAdultPolicy])
+  );
 
   const handleAddFolder = async () => {
     if (!folderInput.trim()) {
@@ -118,6 +141,45 @@ export default function SettingsScreen() {
       }
     } finally {
       setLockBusy(false);
+    }
+  };
+
+  const handleToggleAdultContent = async (next: boolean) => {
+    if (adultBusy) return;
+    if (!next) {
+      await setAdultContentEnabled(false);
+      return;
+    }
+
+    setAdultBusy(true);
+    try {
+      const check = await canUseDeviceLock();
+      if (check.ok) {
+        beginExternalActivity();
+        try {
+          const authRes = await promptDeviceLock("Enable adult content");
+          if (!authRes.success) {
+            if (authRes.error && authRes.error !== "cancelled") {
+              Alert.alert("Verification failed", authRes.error);
+            }
+            return;
+          }
+        } finally {
+          endExternalActivity();
+        }
+      }
+      await setAdultContentEnabled(true);
+    } finally {
+      setAdultBusy(false);
+    }
+  };
+
+  const handleGuestRedgifsConnect = async () => {
+    setAdultBusy(true);
+    const res = await connectRedgifsGuest();
+    setAdultBusy(false);
+    if (!res.success) {
+      Alert.alert("RedGifs Connection Failed", res.error || "Check server connection.");
     }
   };
 
@@ -201,6 +263,129 @@ export default function SettingsScreen() {
             />
           </View>
         </View>
+
+        {/* Adult Content — strictly visible ONLY when Admin policy permits */}
+        {adultPolicy?.effectiveAllowed ? (
+          <View style={styles.card}>
+            <View style={styles.cardHeader}>
+              <ShieldAlert size={18} color="#f43f5e" />
+              <Text style={styles.cardTitle}>Adult Content</Text>
+            </View>
+            <Text style={styles.cardSub}>
+              Enabled by administrator. Turn on Adult Content and individual providers to switch Reels by long-pressing the Reels tab icon.
+            </Text>
+
+            <View style={styles.lockRow}>
+              <Text style={styles.lockLabel}>
+                Enable Adult Content ({adultContentEnabled ? "On" : "Off"})
+              </Text>
+              <Switch
+                value={adultContentEnabled}
+                onValueChange={(val) => void handleToggleAdultContent(val)}
+                disabled={adultBusy}
+                trackColor={{ false: "#262626", true: "#f43f5e" }}
+                thumbColor={adultContentEnabled ? "#ffffff" : "#a3a3a3"}
+                ios_backgroundColor="#262626"
+              />
+            </View>
+
+            {adultContentEnabled ? (
+              <View style={styles.adultNestedBox}>
+                {adultPolicy.providers
+                  .filter((p) => p.enabled)
+                  .map((provider) => {
+                    const isProviderOn = !!enabledAdultProviders[provider.id];
+                    return (
+                      <View key={provider.id} style={styles.adultProviderBlock}>
+                        <View style={styles.lockRow}>
+                          <View style={styles.providerLabelRow}>
+                            <Flame size={15} color={isProviderOn ? "#f43f5e" : "#737373"} />
+                            <Text style={styles.providerLabel}>{provider.label}</Text>
+                          </View>
+                          <Switch
+                            value={isProviderOn}
+                            onValueChange={(val) => void setAdultProviderEnabled(provider.id, val)}
+                            trackColor={{ false: "#262626", true: "#f43f5e" }}
+                            thumbColor={isProviderOn ? "#ffffff" : "#a3a3a3"}
+                            ios_backgroundColor="#262626"
+                          />
+                        </View>
+
+                        {provider.id === "redgifs" && isProviderOn ? (
+                          <View style={styles.redgifsLoginBox}>
+                            <View style={styles.redgifsStatusRow}>
+                              <Text style={styles.redgifsStatusTitle}>RedGifs Session</Text>
+                              <View
+                                style={[
+                                  styles.statusPill,
+                                  redgifsSession.connected
+                                    ? styles.statusPillActive
+                                    : styles.statusPillIdle,
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.statusPillText,
+                                    redgifsSession.connected && styles.statusPillTextActive,
+                                  ]}
+                                >
+                                  {redgifsSession.connected
+                                    ? redgifsSession.mode === "account"
+                                      ? redgifsSession.username
+                                        ? `Signed in (${redgifsSession.username})`
+                                        : "Account Token"
+                                      : "Guest Token"
+                                    : "Not Connected"}
+                                </Text>
+                              </View>
+                            </View>
+
+                            <View style={styles.redgifsBtnRow}>
+                              <TouchableOpacity
+                                style={styles.redgifsPrimaryBtn}
+                                onPress={() => setShowRedgifsLogin(true)}
+                              >
+                                <LogIn size={14} color="#000000" />
+                                <Text style={styles.redgifsPrimaryBtnText}>
+                                  {redgifsSession.mode === "account"
+                                    ? "Re-authenticate"
+                                    : "RedGifs Login"}
+                                </Text>
+                              </TouchableOpacity>
+
+                              {!redgifsSession.connected ? (
+                                <TouchableOpacity
+                                  style={styles.redgifsSecondaryBtn}
+                                  onPress={() => void handleGuestRedgifsConnect()}
+                                  disabled={adultBusy}
+                                >
+                                  <KeyRound size={14} color="#fafafa" />
+                                  <Text style={styles.redgifsSecondaryBtnText}>Guest</Text>
+                                </TouchableOpacity>
+                              ) : (
+                                <TouchableOpacity
+                                  style={styles.redgifsSecondaryBtn}
+                                  onPress={() => void disconnectRedgifs()}
+                                >
+                                  <Text style={styles.redgifsDisconnectText}>Disconnect</Text>
+                                </TouchableOpacity>
+                              )}
+                            </View>
+                          </View>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+
+                {adultPolicy.providers.filter((p) => p.enabled).length === 0 ? (
+                  <Text style={styles.noProvidersText}>
+                    No adult providers are currently enabled by the administrator.
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
 
         {/* Home layout — mobile only */}
         <View style={styles.card}>
@@ -342,6 +527,10 @@ export default function SettingsScreen() {
         onClose={() => setShowServerModal(false)}
       />
       <MediaUploadSheet visible={showUpload} onClose={() => setShowUpload(false)} />
+      <RedgifsLoginModal
+        visible={showRedgifsLogin}
+        onClose={() => setShowRedgifsLogin(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -564,5 +753,111 @@ const styles = StyleSheet.create({
     color: "#ef4444",
     fontSize: 14,
     fontWeight: "700",
+  },
+  adultNestedBox: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "#262626",
+    gap: 12,
+  },
+  adultProviderBlock: {
+    backgroundColor: "#000000",
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: "#262626",
+    gap: 10,
+  },
+  providerLabelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  providerLabel: {
+    color: "#fafafa",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  noProvidersText: {
+    color: "#737373",
+    fontSize: 12,
+  },
+  redgifsLoginBox: {
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: "#1f1f1f",
+    gap: 10,
+  },
+  redgifsStatusRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  redgifsStatusTitle: {
+    fontSize: 12,
+    color: "#a3a3a3",
+    fontWeight: "600",
+  },
+  statusPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+  },
+  statusPillIdle: {
+    backgroundColor: "#262626",
+  },
+  statusPillActive: {
+    backgroundColor: "rgba(244, 63, 94, 0.16)",
+  },
+  statusPillText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#a3a3a3",
+  },
+  statusPillTextActive: {
+    color: "#fda4af",
+  },
+  redgifsBtnRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  redgifsPrimaryBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#fafafa",
+    paddingVertical: 9,
+    borderRadius: 8,
+  },
+  redgifsPrimaryBtnText: {
+    color: "#000000",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  redgifsSecondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    backgroundColor: "#171717",
+    borderWidth: 1,
+    borderColor: "#262626",
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 8,
+  },
+  redgifsSecondaryBtnText: {
+    color: "#fafafa",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  redgifsDisconnectText: {
+    color: "#f87171",
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

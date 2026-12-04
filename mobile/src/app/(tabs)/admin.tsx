@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   Modal,
   Platform,
+  Switch,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import {
@@ -22,8 +23,12 @@ import {
   X,
   AlertTriangle,
   Info,
+  ShieldAlert,
+  Flame,
+  Lock,
 } from "lucide-react-native";
 import { apiFetch } from "../../lib/api";
+import { useMobileStore } from "../../store/useMobileStore";
 
 interface UserItem {
   id: string;
@@ -31,7 +36,20 @@ interface UserItem {
   email: string;
   role: string | null;
   banned: boolean | null;
+  adultAccess?: "inherit" | "allowed" | "blocked" | string | null;
   createdAt: string;
+}
+
+interface AdultProviderAdminItem {
+  id: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+}
+
+interface AdultAdminConfig {
+  adultFeaturesEnabled: boolean;
+  providers: AdultProviderAdminItem[];
 }
 
 interface SystemLogItem {
@@ -46,9 +64,15 @@ interface SystemLogItem {
 }
 
 export default function AdminScreen() {
-  const [activeTab, setActiveTab] = useState<"users" | "logs">("users");
+  const { fetchAdultPolicy } = useMobileStore();
+  const [activeTab, setActiveTab] = useState<"users" | "logs" | "adult">("users");
   const [users, setUsers] = useState<UserItem[]>([]);
   const [logs, setLogs] = useState<SystemLogItem[]>([]);
+  const [adultConfig, setAdultConfig] = useState<AdultAdminConfig>({
+    adultFeaturesEnabled: false,
+    providers: [],
+  });
+  const [adultSaving, setAdultSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selectedLog, setSelectedLog] = useState<SystemLogItem | null>(null);
 
@@ -82,13 +106,75 @@ export default function AdminScreen() {
     }
   };
 
+  const fetchAdultConfig = async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch("/api/admin/adult-control");
+      if (res.ok) {
+        const data = (await res.json()) as AdultAdminConfig;
+        setAdultConfig(data);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === "users") {
       fetchUsers();
-    } else {
+    } else if (activeTab === "logs") {
       fetchLogs();
+    } else {
+      fetchAdultConfig();
     }
   }, [activeTab]);
+
+  const handleUpdateAdultConfig = async (payload: {
+    adultFeaturesEnabled?: boolean;
+    providers?: Record<string, { enabled: boolean }>;
+  }) => {
+    setAdultSaving(true);
+    try {
+      const res = await apiFetch("/api/admin/adult-control", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as AdultAdminConfig;
+        setAdultConfig(data);
+        void fetchAdultPolicy();
+      }
+    } catch {
+      // ignore
+    } finally {
+      setAdultSaving(false);
+    }
+  };
+
+  const handleCycleAdultAccess = async (user: UserItem) => {
+    const order = ["inherit", "allowed", "blocked"] as const;
+    const current =
+      user.adultAccess === "allowed" || user.adultAccess === "blocked"
+        ? user.adultAccess
+        : "inherit";
+    const next = order[(order.indexOf(current) + 1) % order.length];
+    try {
+      const res = await apiFetch(`/api/admin/users?id=${user.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: user.id, adultAccess: next }),
+      });
+      if (res.ok) {
+        await fetchUsers();
+        void fetchAdultPolicy();
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const handleToggleRole = async (user: UserItem) => {
     const newRole = user.role === "admin" ? "user" : "admin";
@@ -176,7 +262,22 @@ export default function AdminScreen() {
                 activeTab === "logs" && styles.tabBtnTextActive,
               ]}
             >
-              System Logs ({logs.length})
+              Logs ({logs.length})
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.tabBtn, activeTab === "adult" && styles.tabBtnActive]}
+            onPress={() => setActiveTab("adult")}
+          >
+            <ShieldAlert size={14} color={activeTab === "adult" ? "#000000" : "#f43f5e"} />
+            <Text
+              style={[
+                styles.tabBtnText,
+                activeTab === "adult" && styles.tabBtnTextActive,
+              ]}
+            >
+              Adult
             </Text>
           </TouchableOpacity>
         </View>
@@ -239,6 +340,21 @@ export default function AdminScreen() {
                 </TouchableOpacity>
 
                 <TouchableOpacity
+                  style={styles.actionPill}
+                  onPress={() => void handleCycleAdultAccess(item)}
+                >
+                  <ShieldAlert size={12} color="#f43f5e" />
+                  <Text style={styles.actionPillText}>
+                    Adult:{" "}
+                    {item.adultAccess === "blocked"
+                      ? "Blocked"
+                      : item.adultAccess === "allowed"
+                      ? "Allowed"
+                      : "Inherit"}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
                   style={styles.deleteIconBtn}
                   onPress={() => handleDeleteUser(item)}
                 >
@@ -248,6 +364,62 @@ export default function AdminScreen() {
             </View>
           )}
         />
+      ) : activeTab === "adult" ? (
+        /* Adult Control Tab */
+        <ScrollView contentContainerStyle={styles.listPadding}>
+          <View style={styles.adultCard}>
+            <View style={styles.adultHeaderRow}>
+              <View style={styles.adultTitleWrap}>
+                <Lock size={16} color="#f43f5e" />
+                <Text style={styles.adultTitle}>Adult-Only Features</Text>
+              </View>
+              <Switch
+                value={adultConfig.adultFeaturesEnabled}
+                onValueChange={(val) =>
+                  void handleUpdateAdultConfig({ adultFeaturesEnabled: val })
+                }
+                disabled={adultSaving}
+                trackColor={{ false: "#262626", true: "#f43f5e" }}
+                thumbColor={adultConfig.adultFeaturesEnabled ? "#ffffff" : "#a3a3a3"}
+                ios_backgroundColor="#262626"
+              />
+            </View>
+            <Text style={styles.adultSub}>
+              Master switch. When off, mobile Settings hides Adult Content completely and all RedGifs API endpoints return 403.
+            </Text>
+          </View>
+
+          <View style={styles.adultCard}>
+            <View style={styles.adultTitleWrap}>
+              <Flame size={16} color="#f43f5e" />
+              <Text style={styles.adultTitle}>Adult Providers</Text>
+            </View>
+            <Text style={[styles.adultSub, { marginBottom: 12 }]}>
+              Toggle individual adult providers available when Adult-Only Features are enabled.
+            </Text>
+
+            {adultConfig.providers.map((provider) => (
+              <View key={provider.id} style={styles.providerRowCard}>
+                <View style={{ flex: 1, paddingRight: 10 }}>
+                  <Text style={styles.providerName}>{provider.label}</Text>
+                  <Text style={styles.providerDesc}>{provider.description}</Text>
+                </View>
+                <Switch
+                  value={provider.enabled}
+                  onValueChange={(val) =>
+                    void handleUpdateAdultConfig({
+                      providers: { [provider.id]: { enabled: val } },
+                    })
+                  }
+                  disabled={adultSaving}
+                  trackColor={{ false: "#262626", true: "#f43f5e" }}
+                  thumbColor={provider.enabled ? "#ffffff" : "#a3a3a3"}
+                  ios_backgroundColor="#262626"
+                />
+              </View>
+            ))}
+          </View>
+        </ScrollView>
       ) : (
         /* System Logs Tab */
         <FlatList
@@ -581,5 +753,56 @@ const styles = StyleSheet.create({
     padding: 10,
     borderRadius: 8,
     marginTop: 4,
+  },
+  adultCard: {
+    backgroundColor: "#171717",
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: "#262626",
+  },
+  adultHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 6,
+  },
+  adultTitleWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 4,
+  },
+  adultTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#fafafa",
+  },
+  adultSub: {
+    fontSize: 12,
+    color: "#a3a3a3",
+    lineHeight: 18,
+  },
+  providerRowCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "#000000",
+    padding: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#262626",
+    marginTop: 8,
+  },
+  providerName: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#fafafa",
+  },
+  providerDesc: {
+    fontSize: 11,
+    color: "#737373",
+    marginTop: 2,
   },
 });

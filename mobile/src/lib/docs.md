@@ -4,7 +4,9 @@ Mobile client utilities, API/auth helpers, playback state helpers, and Bun unit 
 
 ## Files
 
-- `api.ts` — Server URL & Better-Auth session token persistence, `apiFetch`, `pingServer`, and media/thumbnail URL builders.
+- `api.ts` — Server URL & Better-Auth session token persistence, `apiFetch` (auto-injecting `X-Redgifs-Token` on `/api/redgifs` calls), `pingServer`, local media/thumbnail URL builders, and `buildRedgifsStreamUrl` / `resolveMediaFileUrl` / `resolveMediaThumbnailUrl` helpers.
+- `reel-providers.ts` / `reel-providers.test.ts` — Scalable `REEL_PROVIDERS_REGISTRY`, policy visibility filtering (`getVisibleReelProviders`, `isAdultProviderEnabled`, `resolveSourceAfterPolicyChange`, `filterVisibleMediaByAdultPolicy`), and Bun unit tests. Created to support Reels, RedGifs, and future adult providers uniformly.
+- `redgifs-auth.ts` — SecureStore-backed RedGifs session manager (`loadRedgifsSession`, `saveRedgifsAccountSession`, `saveRedgifsGuestSession`, `clearRedgifsSession`) storing WebView-captured user tokens or temporary guest session metadata. Created for RedGifs authentication persistence.
 - `app-lock.ts` — Biometric/device app-lock utilities.
 - `auth-session.ts` / `auth-session.test.ts` — Session token helpers and tests.
 - `folder-filter.ts` — Client-side folder filtering helper for media lists.

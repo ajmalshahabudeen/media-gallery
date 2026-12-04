@@ -3,30 +3,29 @@ import { headers } from "next/headers";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { logger } from "@/lib/logger";
+import { getUserSession } from "@/lib/auth-utils";
+import { normalizeUserOverride } from "@/lib/adult-policy-shared";
 
 /**
- * Verify current user is admin
+ * Verify current user is admin (supports Web cookies and Mobile Bearer tokens)
  */
-async function checkAdminSession() {
-  const reqHeaders = await headers();
-  const session = await auth.api.getSession({
-    headers: reqHeaders,
-  });
+async function checkAdminSession(request?: NextRequest) {
+  const session = await getUserSession(request);
 
   if (!session?.user) {
     return { authorized: false, error: "Unauthorized", status: 401, session: null };
   }
 
   // Check if role is admin
-  if (session.user.role !== "admin") {
+  if ((session.user as { role?: string | null }).role !== "admin") {
     return { authorized: false, error: "Forbidden: Admin access required", status: 403, session };
   }
 
   return { authorized: true, error: null, status: 200, session };
 }
 
-export async function GET() {
-  const authCheck = await checkAdminSession();
+export async function GET(request: NextRequest) {
+  const authCheck = await checkAdminSession(request);
   if (!authCheck.authorized) {
     return NextResponse.json({ error: authCheck.error }, { status: authCheck.status });
   }
@@ -42,6 +41,7 @@ export async function GET() {
         banned: true,
         banReason: true,
         banExpires: true,
+        adultAccess: true,
         createdAt: true,
         updatedAt: true,
         _count: {
@@ -60,7 +60,7 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
-  const authCheck = await checkAdminSession();
+  const authCheck = await checkAdminSession(request);
   if (!authCheck.authorized) {
     return NextResponse.json({ error: authCheck.error }, { status: authCheck.status });
   }
@@ -97,14 +97,16 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
-  const authCheck = await checkAdminSession();
+  const authCheck = await checkAdminSession(request);
   if (!authCheck.authorized) {
     return NextResponse.json({ error: authCheck.error }, { status: authCheck.status });
   }
 
   try {
     const body = await request.json();
-    const { userId, role, banned, banReason } = body;
+    const { searchParams } = new URL(request.url);
+    const userId = body.userId || searchParams.get("id");
+    const { role, banned, banReason, adultAccess } = body;
 
     if (!userId) {
       return NextResponse.json({ error: "Missing userId" }, { status: 400 });
@@ -139,10 +141,18 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
+    if (adultAccess !== undefined) {
+      const normalizedAccess = normalizeUserOverride(adultAccess);
+      await prisma.user.update({
+        where: { id: userId },
+        data: { adultAccess: normalizedAccess },
+      });
+    }
+
     await logger.info("USER_UPDATED", `Admin updated user [${userId}]`, {
       userEmail: authCheck.session?.user.email,
       userId: authCheck.session?.user.id,
-      metadata: { targetUserId: userId, role, banned, banReason },
+      metadata: { targetUserId: userId, role, banned, banReason, adultAccess },
     });
 
     return NextResponse.json({ success: true });
@@ -152,8 +162,10 @@ export async function PATCH(request: NextRequest) {
   }
 }
 
+export const PUT = PATCH;
+
 export async function DELETE(request: NextRequest) {
-  const authCheck = await checkAdminSession();
+  const authCheck = await checkAdminSession(request);
   if (!authCheck.authorized) {
     return NextResponse.json({ error: authCheck.error }, { status: authCheck.status });
   }

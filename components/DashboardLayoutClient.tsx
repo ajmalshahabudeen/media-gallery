@@ -19,6 +19,7 @@ import {
   Clapperboard,
   Maximize2,
   Minimize2,
+  ShieldAlert,
 } from "lucide-react";
 import {
   SidebarProvider,
@@ -131,6 +132,12 @@ export function DashboardLayoutClient({
             href: "/dashboard/logs",
             icon: ScrollText,
             active: pathname === "/dashboard/logs",
+          },
+          {
+            name: "Adult Control",
+            href: "/dashboard/adult-control",
+            icon: ShieldAlert,
+            active: pathname === "/dashboard/adult-control",
           },
         ]
       : []),

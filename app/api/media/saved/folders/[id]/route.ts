@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getUserSession } from "@/lib/auth-utils";
+import { resolveAllowedAdultProvidersForRequest } from "@/lib/adult-control";
 import { prisma } from "@/lib/prisma";
 import { getSavedStateForUser } from "@/lib/saved-media";
 
@@ -56,7 +57,8 @@ export async function PATCH(
       data: { name: rawName },
     });
 
-    const state = await getSavedStateForUser(userId);
+    const allowedAdultProviders = await resolveAllowedAdultProvidersForRequest(request, userId);
+    const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
     return NextResponse.json(state);
   } catch {
     return NextResponse.json({ error: "Failed to rename save folder" }, { status: 500 });
@@ -101,7 +103,8 @@ export async function DELETE(
       });
     });
 
-    const state = await getSavedStateForUser(userId);
+    const allowedAdultProviders = await resolveAllowedAdultProvidersForRequest(request, userId);
+    const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
     return NextResponse.json(state);
   } catch {
     return NextResponse.json({ error: "Failed to delete save folder" }, { status: 500 });

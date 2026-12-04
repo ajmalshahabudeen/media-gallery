@@ -1331,3 +1331,28 @@ Status: Updated (awaiting user run of `./run.bat`).
    - `bun run lint` (`eslint . --no-warn-ignored`): 0 errors.
    - `bun run build` (`next build`): compiled 38/38 routes with 0 errors.
 Status: Completed.
+
+
+[2026-12-04] Request 145:
+1. Implemented strict Adult Control and scalable RedGifs integration powered by `scrazzz/redgifs` (`https://github.com/scrazzz/redgifs`).
+2. Database & Adult Policy (`prisma/schema.prisma`, `lib/adult-policy-shared.ts`, `lib/adult-control.ts`, `lib/saved-media.ts`):
+   - Added `AdultControlConfig` singleton model (master `adultFeaturesEnabled` switch + scalable `providersJson` registry), per-user `User.adultAccess` override (`inherit` | `allowed` | `blocked`), and adult tagging (`source`, `provider`, `isAdult`, `thumbnailUrl`, `remoteUrl`, `metadataJson`) on `FavoriteMedia` and `SavedMedia`.
+   - Enforced strict server-side `403` gating via `requireAdultProviderAccess` and filtered adult items out of Favorites/Saved unless `includeAdult=1` and Admin policy permits them.
+3. Python `scrazzz/redgifs` Microservice & Docker (`scripts/redgifs_service.py`, `lib/redgifs-client.ts`, `lib/redgifs-mapper.ts`, `Dockerfile`, `docker-entrypoint.sh`):
+   - Installed `py3-requests`, `py3-aiohttp`, `py3-click`, and `scrazzz/redgifs` in `Dockerfile` and started `scripts/redgifs_service.py` on `127.0.0.1:38480` in `docker-entrypoint.sh` (with CLI fallback for local dev).
+   - Exposed `/api/admin/adult-control`, `/api/adult/status`, `/api/redgifs/feed`, `/api/redgifs/search`, and `/api/redgifs/stream` (Range/`206`/`?full=1` proxy with `*.redgifs.com` SSRF allowlist), plus `adultAccess` & `PUT` support in `/api/admin/users`.
+4. Web Admin UI (`app/dashboard/adult-control/page.tsx`, `app/dashboard/users/page.tsx`, `components/DashboardLayoutClient.tsx`):
+   - Added Admin sidebar link and `/dashboard/adult-control` page with separate **Adult-Only Features** master switch and scalable provider toggles (**RedGifs**), plus per-user **Adult Access** override column and dialog in `/dashboard/users`.
+5. Mobile App (`mobile/`):
+   - Installed `react-native-webview` via Bun and built `RedgifsLoginModal.tsx` (in-app WebView token capture + `scrazzz/redgifs` `/v2/auth/temporary` guest session fallback stored in `expo-secure-store` via `redgifs-auth.ts`).
+   - Built scalable `REEL_PROVIDERS_REGISTRY` (`mobile/src/lib/reel-providers.ts`), `ReelSourcePopover.tsx`, `RedgifsSearchModal.tsx`, Mobile Admin **Adult** tab + per-user Adult pill (`admin.tsx`), device-lock-gated **Adult Content** card + nested **RedGifs** toggle & login inside `settings.tsx`, long-press Reels tab icon switcher in `(tabs)/_layout.tsx`, and automatic reset to `"local"` Reels on app background/lock/revocation (`AppLockGate.tsx`, `reels.tsx`).
+   - Extended `ReelsFeed.tsx`, `ReelItem.tsx`, `FilePreviewModal.tsx`, `MediaCard.tsx`, `InstagramFeed.tsx`, and `saved.tsx` via `resolveMediaFileUrl`/`resolveMediaThumbnailUrl` so RedGifs reuses the exact Reels UI logic, favorites, and Save Folders.
+6. Updated `docs.md` across root, `prisma/`, `lib/`, `scripts/`, `app/api/`, `app/dashboard/`, `components/`, `mobile/src/lib/`, `mobile/src/store/`, `mobile/src/components/`, `mobile/src/components/preview/`, and `mobile/src/app/`.
+7. Verification:
+   - `bun x prisma generate` & `bun x prisma db push`: exited 0.
+   - `python -m py_compile scripts/redgifs_service.py`: exited 0.
+   - `bun test`: 48 pass, 0 fail across 10 files.
+   - `bun run --cwd mobile lint` (`tsc --noEmit`): 0 errors.
+   - `bun run lint` (`eslint . --no-warn-ignored`): 0 errors.
+   - `bun run build` (`next build`): 41/41 static/dynamic routes compiled with 0 errors.
+Status: Completed (pending native APK rebuild for `react-native-webview` and Docker container rebuild/manual UI testing).

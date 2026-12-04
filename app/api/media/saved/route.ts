@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getUserSession } from "@/lib/auth-utils";
 import {
+  requireAdultProviderAccess,
+  resolveAllowedAdultProvidersForRequest,
+} from "@/lib/adult-control";
+import {
   getSavedStateForUser,
   quickSaveToDefaultFolder,
   setMediaSaveFolders,
@@ -18,7 +22,13 @@ export async function GET(request: NextRequest) {
 
   try {
     const folderId = new URL(request.url).searchParams.get("folderId");
-    const state = await getSavedStateForUser(session.user.id, folderId);
+    const allowedAdultProviders = await resolveAllowedAdultProvidersForRequest(
+      request,
+      session.user.id
+    );
+    const state = await getSavedStateForUser(session.user.id, folderId, {
+      allowedAdultProviders,
+    });
     return NextResponse.json(state);
   } catch {
     return NextResponse.json({ error: "Failed to fetch saved media" }, { status: 500 });
@@ -44,9 +54,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Missing media path" }, { status: 400 });
     }
 
+    const itemIsAdult = !!media.isAdult || (!!media.source && media.source !== "local");
+    const resolvedProvider = media.provider || (media.source && media.source !== "local" ? media.source : null);
+    if (action !== "unsave" && itemIsAdult) {
+      const guard = await requireAdultProviderAccess(request, resolvedProvider || "redgifs");
+      if (!guard.ok) return guard.response;
+    }
+
+    const allowedAdultProviders = await resolveAllowedAdultProvidersForRequest(request, userId);
+
     if (action === "quick-save") {
       const result = await quickSaveToDefaultFolder(userId, media);
-      const state = await getSavedStateForUser(userId);
+      const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
       return NextResponse.json({ ...result, ...state });
     }
 
@@ -58,7 +77,7 @@ export async function POST(request: NextRequest) {
       const result = await toggleMediaInSaveFolder(userId, media, saveFolderId, {
         moveFromDefault: !!body?.moveFromDefault,
       });
-      const state = await getSavedStateForUser(userId);
+      const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
       return NextResponse.json({ ...result, ...state });
     }
 
@@ -67,13 +86,13 @@ export async function POST(request: NextRequest) {
         ? body.folderIds.filter((id: unknown): id is string => typeof id === "string")
         : [];
       const result = await setMediaSaveFolders(userId, media, folderIds);
-      const state = await getSavedStateForUser(userId);
+      const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
       return NextResponse.json({ ...result, ...state });
     }
 
     if (action === "unsave") {
       const result = await unsaveMedia(userId, media.path);
-      const state = await getSavedStateForUser(userId);
+      const state = await getSavedStateForUser(userId, null, { allowedAdultProviders });
       return NextResponse.json({ ...result, ...state });
     }
 

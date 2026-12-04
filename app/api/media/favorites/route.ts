@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getUserSession } from "@/lib/auth-utils";
 import { prisma } from "@/lib/prisma";
+import {
+  requireAdultProviderAccess,
+  resolveAllowedAdultProvidersForRequest,
+} from "@/lib/adult-control";
 
 // GET /api/media/favorites - List user's favorite media items
 export async function GET(request: NextRequest) {
@@ -13,8 +17,17 @@ export async function GET(request: NextRequest) {
   const userId = session.user.id;
 
   try {
+    const allowedProviders = await resolveAllowedAdultProvidersForRequest(request, userId);
+    const whereClause =
+      allowedProviders.length > 0
+        ? {
+            userId,
+            OR: [{ isAdult: false }, { isAdult: true, provider: { in: allowedProviders } }],
+          }
+        : { userId, isAdult: false };
+
     const favorites = await prisma.favoriteMedia.findMany({
-      where: { userId },
+      where: whereClause,
       orderBy: { createdAt: "desc" },
     });
 
@@ -36,10 +49,31 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const { path, name, folder, type, extension, size, modifiedAt } = body;
+    const {
+      path,
+      name,
+      folder,
+      type,
+      extension,
+      size,
+      modifiedAt,
+      source,
+      provider,
+      isAdult,
+      thumbnailUrl,
+      remoteUrl,
+      metadataJson,
+    } = body;
 
     if (!path) {
       return NextResponse.json({ error: "Missing path parameter" }, { status: 400 });
+    }
+
+    const itemIsAdult = !!isAdult || (!!source && source !== "local");
+    const resolvedProvider = provider || (source && source !== "local" ? source : null);
+    if (itemIsAdult) {
+      const guard = await requireAdultProviderAccess(request, resolvedProvider || "redgifs");
+      if (!guard.ok) return guard.response;
     }
 
     const existing = await prisma.favoriteMedia.findUnique({
@@ -68,6 +102,12 @@ export async function POST(request: NextRequest) {
           type: type || "document",
           extension: extension || "",
           size: typeof size === "number" ? size : 0,
+          source: source || "local",
+          provider: resolvedProvider,
+          isAdult: itemIsAdult,
+          thumbnailUrl: thumbnailUrl || null,
+          remoteUrl: remoteUrl || null,
+          metadataJson: metadataJson || null,
           modifiedAt: modifiedAt ? new Date(modifiedAt) : new Date(),
         },
       });

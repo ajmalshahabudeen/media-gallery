@@ -16,10 +16,59 @@ import {
   isExplicitUnauthenticated,
   readAuthToken,
 } from "../lib/auth-session";
+import {
+  filterVisibleMediaByAdultPolicy,
+  resolveSourceAfterPolicyChange,
+  type AdultPolicyStatus,
+  type ReelProviderId,
+} from "../lib/reel-providers";
+import {
+  clearRedgifsSession,
+  EMPTY_REDGIFS_SESSION,
+  loadRedgifsSession,
+  saveRedgifsAccountSession,
+  saveRedgifsGuestSession,
+  type RedgifsSessionState,
+} from "../lib/redgifs-auth";
 
 export const GALLERY_LAYOUT_KEY = "media_gallery_home_layout";
 export const FOLDER_FILTER_KEY = "media_gallery_folder_filter";
 export const APP_LOCK_KEY = "media_gallery_app_lock";
+export const ADULT_SETTINGS_KEY = "media_gallery_adult_settings_v1";
+
+type AdultSettingsPersist = {
+  adultContentEnabled: boolean;
+  enabledAdultProviders: Record<string, boolean>;
+};
+
+function shouldIncludeAdultInSaved(state: {
+  adultPolicy: AdultPolicyStatus | null;
+  adultContentEnabled: boolean;
+}) {
+  return !!(
+    state.adultPolicy?.effectiveAllowed &&
+    state.adultContentEnabled &&
+    state.adultPolicy.allowedProviderIds.length > 0
+  );
+}
+
+function savedQuerySuffix(state: {
+  adultPolicy: AdultPolicyStatus | null;
+  adultContentEnabled: boolean;
+}) {
+  return shouldIncludeAdultInSaved(state) ? "?includeAdult=1" : "";
+}
+async function persistAdultSettings(
+  adultContentEnabled: boolean,
+  enabledAdultProviders: Record<string, boolean>
+) {
+  try {
+    const payload: AdultSettingsPersist = { adultContentEnabled, enabledAdultProviders };
+    await AsyncStorage.setItem(ADULT_SETTINGS_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore persist errors
+  }
+}
 
 export type GalleryLayout = "grid" | "feed";
 
@@ -54,6 +103,12 @@ export interface MediaFile {
   type: "image" | "video" | "audio" | "other";
   mimeType: string;
   modifiedAt: string;
+  source?: "local" | "redgifs" | string;
+  provider?: string | null;
+  isAdult?: boolean;
+  thumbnailUrl?: string | null;
+  remoteUrl?: string | null;
+  metadataJson?: string | null;
 }
 
 export interface MediaFolderItem {
@@ -63,12 +118,21 @@ export interface MediaFolderItem {
   createdAt: string;
 }
 
+export interface SavePreviewItem {
+  path: string;
+  source: string;
+  provider: string | null;
+  isAdult: boolean;
+  thumbnailUrl: string | null;
+}
+
 export interface SaveFolderItem {
   id: string;
   name: string;
   isDefault: boolean;
   itemCount: number;
   previewPaths: string[];
+  previewItems?: SavePreviewItem[];
   createdAt: string;
   updatedAt: string;
 }
@@ -117,6 +181,12 @@ interface MobileState {
   selectedFolders: string[];
   appLockEnabled: boolean;
 
+  adultPolicy: AdultPolicyStatus | null;
+  adultContentEnabled: boolean;
+  enabledAdultProviders: Record<string, boolean>;
+  activeReelSource: ReelProviderId;
+  redgifsSession: RedgifsSessionState;
+
   setServerUrl: (url: string) => Promise<void>;
   setSearchQuery: (query: string) => void;
   setSelectedType: (type: "all" | "image" | "video" | "audio") => void;
@@ -131,6 +201,16 @@ interface MobileState {
   setSelectedFolders: (folders: string[]) => void;
   toggleSelectedFolder: (folder: string) => void;
   setAppLockEnabled: (enabled: boolean) => Promise<void>;
+
+  fetchAdultPolicy: () => Promise<AdultPolicyStatus | null>;
+  setAdultContentEnabled: (enabled: boolean) => Promise<void>;
+  setAdultProviderEnabled: (providerId: string, enabled: boolean) => Promise<void>;
+  setActiveReelSource: (source: ReelProviderId) => void;
+  resetActiveReelSource: () => void;
+  refreshRedgifsSession: () => Promise<RedgifsSessionState>;
+  connectRedgifsGuest: () => Promise<{ success: boolean; error?: string }>;
+  saveRedgifsAccount: (token: string, username?: string | null) => Promise<void>;
+  disconnectRedgifs: () => Promise<void>;
 
   initApp: () => Promise<void>;
   checkAuth: () => Promise<boolean>;
@@ -216,6 +296,12 @@ export const useMobileStore = create<MobileState>((set, get) => ({
   selectedFolders: [],
   appLockEnabled: false,
 
+  adultPolicy: null,
+  adultContentEnabled: false,
+  enabledAdultProviders: { redgifs: false },
+  activeReelSource: "local",
+  redgifsSession: EMPTY_REDGIFS_SESSION,
+
   setServerUrl: async (url: string) => {
     await saveServerUrl(url);
     set({ serverUrl: url });
@@ -254,6 +340,129 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       // ignore persist errors
     }
   },
+  fetchAdultPolicy: async () => {
+    try {
+      const res = await apiFetch("/api/adult/status");
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          set({
+            adultPolicy: null,
+            activeReelSource: "local",
+          });
+        }
+        return null;
+      }
+      const policy = (await res.json()) as AdultPolicyStatus;
+      const state = get();
+      const nextSource = resolveSourceAfterPolicyChange(state.activeReelSource, {
+        adultPolicy: policy,
+        adultContentEnabled: state.adultContentEnabled,
+        enabledAdultProviders: state.enabledAdultProviders,
+      });
+      set({
+        adultPolicy: policy,
+        activeReelSource: nextSource,
+      });
+      // Immediately scrub or hydrate adult favorites/saved items to match policy
+      void get().fetchFavorites();
+      void get().fetchSaved();
+      return policy;
+    } catch {
+      return null;
+    }
+  },
+  setAdultContentEnabled: async (enabled) => {
+    const state = get();
+    const nextEnabled = enabled && !!state.adultPolicy?.effectiveAllowed;
+    const nextSource = resolveSourceAfterPolicyChange(state.activeReelSource, {
+      adultPolicy: state.adultPolicy,
+      adultContentEnabled: nextEnabled,
+      enabledAdultProviders: state.enabledAdultProviders,
+    });
+    const policyInput = {
+      adultPolicy: state.adultPolicy,
+      adultContentEnabled: nextEnabled,
+      enabledAdultProviders: state.enabledAdultProviders,
+    };
+    set({
+      adultContentEnabled: nextEnabled,
+      activeReelSource: nextSource,
+      favorites: filterVisibleMediaByAdultPolicy(state.favorites, policyInput),
+      savedMedia: filterVisibleMediaByAdultPolicy(state.savedMedia, policyInput),
+    });
+    await persistAdultSettings(nextEnabled, state.enabledAdultProviders);
+    void get().fetchFavorites();
+    void get().fetchSaved();
+  },
+  setAdultProviderEnabled: async (providerId, enabled) => {
+    const state = get();
+    const nextProviders = {
+      ...state.enabledAdultProviders,
+      [providerId]: enabled,
+    };
+    const policyInput = {
+      adultPolicy: state.adultPolicy,
+      adultContentEnabled: state.adultContentEnabled,
+      enabledAdultProviders: nextProviders,
+    };
+    const nextSource = resolveSourceAfterPolicyChange(state.activeReelSource, policyInput);
+    set({
+      enabledAdultProviders: nextProviders,
+      activeReelSource: nextSource,
+      favorites: filterVisibleMediaByAdultPolicy(state.favorites, policyInput),
+      savedMedia: filterVisibleMediaByAdultPolicy(state.savedMedia, policyInput),
+    });
+    await persistAdultSettings(state.adultContentEnabled, nextProviders);
+    void get().fetchFavorites();
+    void get().fetchSaved();
+  },
+  setActiveReelSource: (source) => {
+    const state = get();
+    const resolved = resolveSourceAfterPolicyChange(source, {
+      adultPolicy: state.adultPolicy,
+      adultContentEnabled: state.adultContentEnabled,
+      enabledAdultProviders: state.enabledAdultProviders,
+    });
+    set({ activeReelSource: resolved });
+  },
+  resetActiveReelSource: () => {
+    if (get().activeReelSource !== "local") {
+      set({ activeReelSource: "local" });
+    }
+  },
+  refreshRedgifsSession: async () => {
+    const loaded = await loadRedgifsSession();
+    set({ redgifsSession: loaded });
+    return loaded;
+  },
+  connectRedgifsGuest: async () => {
+    try {
+      const res = await apiFetch("/api/redgifs/feed?mode=trending&page=1&limit=1");
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        return {
+          success: false,
+          error: data?.error || `Failed to connect (HTTP ${res.status})`,
+        };
+      }
+      const next = await saveRedgifsGuestSession();
+      set({ redgifsSession: next });
+      return { success: true };
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : "Network error connecting to RedGifs",
+      };
+    }
+  },
+  saveRedgifsAccount: async (token, username) => {
+    const next = await saveRedgifsAccountSession(token, username);
+    set({ redgifsSession: next });
+  },
+  disconnectRedgifs: async () => {
+    const next = await clearRedgifsSession();
+    set({ redgifsSession: next });
+  },
   setGalleryLayout: async (layout) => {
     set({ galleryLayout: layout });
     try {
@@ -270,11 +479,14 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       let folderFilterEnabled = false;
       let selectedFolders: string[] = [];
       let appLockEnabled = false;
+      let adultContentEnabled = false;
+      let enabledAdultProviders: Record<string, boolean> = { redgifs: false };
       try {
-        const [savedLayout, savedFolderFilter, savedAppLock] = await Promise.all([
+        const [savedLayout, savedFolderFilter, savedAppLock, savedAdultSettings] = await Promise.all([
           AsyncStorage.getItem(GALLERY_LAYOUT_KEY),
           AsyncStorage.getItem(FOLDER_FILTER_KEY),
           AsyncStorage.getItem(APP_LOCK_KEY),
+          AsyncStorage.getItem(ADULT_SETTINGS_KEY),
         ]);
         if (savedLayout === "feed" || savedLayout === "grid") {
           galleryLayout = savedLayout;
@@ -287,10 +499,32 @@ export const useMobileStore = create<MobileState>((set, get) => ({
             : [];
         }
         appLockEnabled = savedAppLock === "1";
+        if (savedAdultSettings) {
+          const parsedAdult = JSON.parse(savedAdultSettings) as Partial<AdultSettingsPersist>;
+          adultContentEnabled = !!parsedAdult?.adultContentEnabled;
+          if (parsedAdult?.enabledAdultProviders && typeof parsedAdult.enabledAdultProviders === "object") {
+            enabledAdultProviders = {
+              redgifs: false,
+              ...parsedAdult.enabledAdultProviders,
+            };
+          }
+        }
       } catch {
         // ignore
       }
-      set({ serverUrl: url, sessionToken: token, galleryLayout, folderFilterEnabled, selectedFolders, appLockEnabled });
+      const redgifsSession = await loadRedgifsSession();
+      set({
+        serverUrl: url,
+        sessionToken: token,
+        galleryLayout,
+        folderFilterEnabled,
+        selectedFolders,
+        appLockEnabled,
+        adultContentEnabled,
+        enabledAdultProviders,
+        activeReelSource: "local",
+        redgifsSession,
+      });
 
       const discovered = await discoverServerUrl({ budgetMs: 4500 });
       if (discovered.url !== get().serverUrl) {
@@ -333,6 +567,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
           await setSessionToken(authToken);
         }
         apply({ user: data.user, sessionToken: authToken, isAuthenticated: true, authChecked: true });
+        void get().fetchAdultPolicy();
         void get().fetchFolders();
         void get().fetchFavorites();
         void get().fetchSaved();
@@ -420,6 +655,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       } catch {
         // Non-fatal: session is already live
       }
+      await get().fetchAdultPolicy();
       await get().fetchFolders();
       await get().fetchFavorites();
       await get().fetchSaved();
@@ -502,6 +738,8 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       // ignore
     }
     await setSessionToken(null);
+    await clearRedgifsSession();
+    await persistAdultSettings(false, { redgifs: false });
     authCheckSeq += 1;
     set({
       user: null,
@@ -514,6 +752,11 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       saveFolders: [],
       savedMedia: [],
       defaultSaveFolderId: null,
+      adultPolicy: null,
+      adultContentEnabled: false,
+      enabledAdultProviders: { redgifs: false },
+      activeReelSource: "local",
+      redgifsSession: EMPTY_REDGIFS_SESSION,
     });
   },
 
@@ -531,10 +774,24 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   fetchFavorites: async () => {
     try {
-      const res = await apiFetch("/api/media/favorites");
+      const state = get();
+      const includeAdult = !!(
+        state.adultPolicy?.effectiveAllowed &&
+        state.adultContentEnabled &&
+        state.adultPolicy.allowedProviderIds.length > 0
+      );
+      const res = await apiFetch(
+        `/api/media/favorites${includeAdult ? "?includeAdult=1" : ""}`
+      );
       if (res.ok) {
         const data = await res.json();
-        set({ favorites: data.favorites || [] });
+        const latest = get();
+        const filtered = filterVisibleMediaByAdultPolicy<MediaFile>(data.favorites || [], {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        });
+        set({ favorites: filtered });
       }
     } catch {
       // ignore
@@ -560,12 +817,24 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   fetchSaved: async () => {
     try {
-      const res = await apiFetch("/api/media/saved");
+      const state = get();
+      const includeAdult = !!(
+        state.adultPolicy?.effectiveAllowed &&
+        state.adultContentEnabled &&
+        state.adultPolicy.allowedProviderIds.length > 0
+      );
+      const res = await apiFetch(`/api/media/saved${includeAdult ? "?includeAdult=1" : ""}`);
       if (res.ok) {
         const data = await res.json();
+        const latest = get();
+        const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(data.items || [], {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        });
         set({
           saveFolders: data.folders || [],
-          savedMedia: data.items || [],
+          savedMedia: filteredItems,
           defaultSaveFolderId: data.defaultFolderId || null,
         });
       }
@@ -576,17 +845,32 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   quickSaveMedia: async (file: MediaFile) => {
     try {
-      const res = await apiFetch("/api/media/saved", {
+      const state = get();
+      const includeAdult = !!(
+        state.adultPolicy?.effectiveAllowed &&
+        state.adultContentEnabled &&
+        state.adultPolicy.allowedProviderIds.length > 0
+      );
+      const res = await apiFetch(`/api/media/saved${includeAdult ? "?includeAdult=1" : ""}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "quick-save", media: file }),
       });
       if (!res.ok) return null;
       const data = await res.json();
+      const latest = get();
+      const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(
+        data.items || latest.savedMedia,
+        {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        }
+      );
       set({
-        saveFolders: data.folders || get().saveFolders,
-        savedMedia: data.items || get().savedMedia,
-        defaultSaveFolderId: data.defaultFolderId || get().defaultSaveFolderId,
+        saveFolders: data.folders || latest.saveFolders,
+        savedMedia: filteredItems,
+        defaultSaveFolderId: data.defaultFolderId || latest.defaultSaveFolderId,
       });
       return {
         saved: !!data.saved,
@@ -604,7 +888,13 @@ export const useMobileStore = create<MobileState>((set, get) => ({
     moveFromDefault = false
   ) => {
     try {
-      const res = await apiFetch("/api/media/saved", {
+      const state = get();
+      const includeAdult = !!(
+        state.adultPolicy?.effectiveAllowed &&
+        state.adultContentEnabled &&
+        state.adultPolicy.allowedProviderIds.length > 0
+      );
+      const res = await apiFetch(`/api/media/saved${includeAdult ? "?includeAdult=1" : ""}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -616,10 +906,19 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       });
       if (!res.ok) return null;
       const data = await res.json();
+      const latest = get();
+      const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(
+        data.items || latest.savedMedia,
+        {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        }
+      );
       set({
-        saveFolders: data.folders || get().saveFolders,
-        savedMedia: data.items || get().savedMedia,
-        defaultSaveFolderId: data.defaultFolderId || get().defaultSaveFolderId,
+        saveFolders: data.folders || latest.saveFolders,
+        savedMedia: filteredItems,
+        defaultSaveFolderId: data.defaultFolderId || latest.defaultSaveFolderId,
       });
       return {
         saved: !!data.saved,
@@ -632,17 +931,32 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   unsaveMedia: async (path: string) => {
     try {
-      const res = await apiFetch("/api/media/saved", {
+      const state = get();
+      const includeAdult = !!(
+        state.adultPolicy?.effectiveAllowed &&
+        state.adultContentEnabled &&
+        state.adultPolicy.allowedProviderIds.length > 0
+      );
+      const res = await apiFetch(`/api/media/saved${includeAdult ? "?includeAdult=1" : ""}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "unsave", media: { path } }),
       });
       if (!res.ok) return false;
       const data = await res.json();
+      const latest = get();
+      const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(
+        data.items || latest.savedMedia,
+        {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        }
+      );
       set({
-        saveFolders: data.folders || get().saveFolders,
-        savedMedia: data.items || get().savedMedia,
-        defaultSaveFolderId: data.defaultFolderId || get().defaultSaveFolderId,
+        saveFolders: data.folders || latest.saveFolders,
+        savedMedia: filteredItems,
+        defaultSaveFolderId: data.defaultFolderId || latest.defaultSaveFolderId,
       });
       return true;
     } catch {
@@ -652,11 +966,20 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   createSaveFolder: async (name: string, media?: MediaFile, moveFromDefault = false) => {
     try {
-      const res = await apiFetch("/api/media/saved/folders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, media, moveFromDefault }),
-      });
+      const state = get();
+      const includeAdult = !!(
+        state.adultPolicy?.effectiveAllowed &&
+        state.adultContentEnabled &&
+        state.adultPolicy.allowedProviderIds.length > 0
+      );
+      const res = await apiFetch(
+        `/api/media/saved/folders${includeAdult ? "?includeAdult=1" : ""}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, media, moveFromDefault }),
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         return {
@@ -664,10 +987,19 @@ export const useMobileStore = create<MobileState>((set, get) => ({
           error: data?.error || `Failed to create folder (HTTP ${res.status})`,
         };
       }
+      const latest = get();
+      const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(
+        data.items || latest.savedMedia,
+        {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        }
+      );
       set({
-        saveFolders: data.folders || get().saveFolders,
-        savedMedia: data.items || get().savedMedia,
-        defaultSaveFolderId: data.defaultFolderId || get().defaultSaveFolderId,
+        saveFolders: data.folders || latest.saveFolders,
+        savedMedia: filteredItems,
+        defaultSaveFolderId: data.defaultFolderId || latest.defaultSaveFolderId,
       });
       return { success: true, folder: data.folder };
     } catch {
@@ -677,11 +1009,14 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   renameSaveFolder: async (id: string, name: string) => {
     try {
-      const res = await apiFetch(`/api/media/saved/folders/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
-      });
+      const res = await apiFetch(
+        `/api/media/saved/folders/${encodeURIComponent(id)}${savedQuerySuffix(get())}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         return {
@@ -689,10 +1024,19 @@ export const useMobileStore = create<MobileState>((set, get) => ({
           error: data?.error || `Failed to rename folder (HTTP ${res.status})`,
         };
       }
+      const latest = get();
+      const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(
+        data.items || latest.savedMedia,
+        {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        }
+      );
       set({
-        saveFolders: data.folders || get().saveFolders,
-        savedMedia: data.items || get().savedMedia,
-        defaultSaveFolderId: data.defaultFolderId || get().defaultSaveFolderId,
+        saveFolders: data.folders || latest.saveFolders,
+        savedMedia: filteredItems,
+        defaultSaveFolderId: data.defaultFolderId || latest.defaultSaveFolderId,
       });
       return { success: true };
     } catch {
@@ -702,9 +1046,12 @@ export const useMobileStore = create<MobileState>((set, get) => ({
 
   deleteSaveFolder: async (id: string) => {
     try {
-      const res = await apiFetch(`/api/media/saved/folders/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
+      const res = await apiFetch(
+        `/api/media/saved/folders/${encodeURIComponent(id)}${savedQuerySuffix(get())}`,
+        {
+          method: "DELETE",
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         return {
@@ -712,10 +1059,19 @@ export const useMobileStore = create<MobileState>((set, get) => ({
           error: data?.error || `Failed to delete folder (HTTP ${res.status})`,
         };
       }
+      const latest = get();
+      const filteredItems = filterVisibleMediaByAdultPolicy<SavedMediaItem>(
+        data.items || latest.savedMedia,
+        {
+          adultPolicy: latest.adultPolicy,
+          adultContentEnabled: latest.adultContentEnabled,
+          enabledAdultProviders: latest.enabledAdultProviders,
+        }
+      );
       set({
-        saveFolders: data.folders || get().saveFolders,
-        savedMedia: data.items || get().savedMedia,
-        defaultSaveFolderId: data.defaultFolderId || get().defaultSaveFolderId,
+        saveFolders: data.folders || latest.saveFolders,
+        savedMedia: filteredItems,
+        defaultSaveFolderId: data.defaultFolderId || latest.defaultSaveFolderId,
       });
       return { success: true };
     } catch {

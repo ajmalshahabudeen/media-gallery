@@ -10,7 +10,21 @@ export interface SaveMediaInput {
   extension?: string;
   size?: number;
   mimeType?: string;
+  source?: string;
+  provider?: string | null;
+  isAdult?: boolean;
+  thumbnailUrl?: string | null;
+  remoteUrl?: string | null;
+  metadataJson?: string | null;
   modifiedAt?: string | Date;
+}
+
+export interface SavePreviewItemDTO {
+  path: string;
+  source: string;
+  provider: string | null;
+  isAdult: boolean;
+  thumbnailUrl: string | null;
 }
 
 export interface SaveFolderDTO {
@@ -19,6 +33,7 @@ export interface SaveFolderDTO {
   isDefault: boolean;
   itemCount: number;
   previewPaths: string[];
+  previewItems?: SavePreviewItemDTO[];
   createdAt: string;
   updatedAt: string;
 }
@@ -32,9 +47,19 @@ export interface SavedMediaDTO {
   extension: string;
   size: number;
   mimeType: string;
+  source: string;
+  provider: string | null;
+  isAdult: boolean;
+  thumbnailUrl: string | null;
+  remoteUrl: string | null;
+  metadataJson: string | null;
   modifiedAt: string;
   createdAt: string;
   folderIds: string[];
+}
+
+export interface GetSavedStateOptions {
+  allowedAdultProviders?: string[] | null;
 }
 
 function normalizeMediaType(type?: string): "image" | "video" | "audio" | "other" {
@@ -44,6 +69,7 @@ function normalizeMediaType(type?: string): "image" | "video" | "audio" | "other
 
 function buildMediaData(userId: string, input: SaveMediaInput) {
   const nameFromPath = input.path.split(/[/\\]/).pop() || "Media";
+  const isAdult = !!input.isAdult || (!!input.source && input.source !== "local");
   return {
     userId,
     path: input.path,
@@ -53,6 +79,12 @@ function buildMediaData(userId: string, input: SaveMediaInput) {
     extension: input.extension || "",
     size: typeof input.size === "number" && Number.isFinite(input.size) ? input.size : 0,
     mimeType: input.mimeType || "video/mp4",
+    source: input.source || "local",
+    provider: input.provider ?? (input.source && input.source !== "local" ? input.source : null),
+    isAdult,
+    thumbnailUrl: input.thumbnailUrl ?? null,
+    remoteUrl: input.remoteUrl ?? null,
+    metadataJson: input.metadataJson ?? null,
     modifiedAt: input.modifiedAt ? new Date(input.modifiedAt) : new Date(),
   };
 }
@@ -85,13 +117,24 @@ export async function ensureDefaultSaveFolder(userId: string) {
 
 export async function getSavedStateForUser(
   userId: string,
-  filterFolderId?: string | null
+  filterFolderId?: string | null,
+  options?: GetSavedStateOptions
 ): Promise<{
   defaultFolderId: string;
   folders: SaveFolderDTO[];
   items: SavedMediaDTO[];
 }> {
   const defaultFolder = await ensureDefaultSaveFolder(userId);
+  const allowedProviders = (options?.allowedAdultProviders || []).filter(Boolean);
+  const adultWhere =
+    allowedProviders.length > 0
+      ? {
+          OR: [
+            { isAdult: false },
+            { isAdult: true, provider: { in: allowedProviders } },
+          ],
+        }
+      : { isAdult: false };
 
   const [rawFolders, rawItems] = await Promise.all([
     prisma.saveFolder.findMany({
@@ -99,10 +142,17 @@ export async function getSavedStateForUser(
       orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
       include: {
         items: {
+          where: { savedMedia: adultWhere },
           orderBy: { createdAt: "desc" },
           include: {
             savedMedia: {
-              select: { path: true },
+              select: {
+                path: true,
+                source: true,
+                provider: true,
+                isAdult: true,
+                thumbnailUrl: true,
+              },
             },
           },
         },
@@ -112,9 +162,10 @@ export async function getSavedStateForUser(
       where: filterFolderId
         ? {
             userId,
+            ...adultWhere,
             folders: { some: { saveFolderId: filterFolderId } },
           }
-        : { userId },
+        : { userId, ...adultWhere },
       orderBy: { createdAt: "desc" },
       include: {
         folders: {
@@ -130,6 +181,13 @@ export async function getSavedStateForUser(
     isDefault: f.isDefault,
     itemCount: f.items.length,
     previewPaths: f.items.slice(0, 4).map((link) => link.savedMedia.path),
+    previewItems: f.items.slice(0, 4).map((link) => ({
+      path: link.savedMedia.path,
+      source: link.savedMedia.source,
+      provider: link.savedMedia.provider,
+      isAdult: link.savedMedia.isAdult,
+      thumbnailUrl: link.savedMedia.thumbnailUrl,
+    })),
     createdAt: f.createdAt.toISOString(),
     updatedAt: f.updatedAt.toISOString(),
   }));
@@ -143,6 +201,12 @@ export async function getSavedStateForUser(
     extension: item.extension,
     size: item.size,
     mimeType: item.mimeType,
+    source: item.source,
+    provider: item.provider,
+    isAdult: item.isAdult,
+    thumbnailUrl: item.thumbnailUrl,
+    remoteUrl: item.remoteUrl,
+    metadataJson: item.metadataJson,
     modifiedAt: item.modifiedAt.toISOString(),
     createdAt: item.createdAt.toISOString(),
     folderIds: item.folders.map((link) => link.saveFolderId),
@@ -226,6 +290,12 @@ export async function toggleMediaInSaveFolder(
         extension: mediaData.extension,
         size: mediaData.size,
         mimeType: mediaData.mimeType,
+        source: mediaData.source,
+        provider: mediaData.provider,
+        isAdult: mediaData.isAdult,
+        thumbnailUrl: mediaData.thumbnailUrl,
+        remoteUrl: mediaData.remoteUrl,
+        metadataJson: mediaData.metadataJson,
       },
       create: mediaData,
     });
@@ -310,6 +380,12 @@ export async function setMediaSaveFolders(
         extension: mediaData.extension,
         size: mediaData.size,
         mimeType: mediaData.mimeType,
+        source: mediaData.source,
+        provider: mediaData.provider,
+        isAdult: mediaData.isAdult,
+        thumbnailUrl: mediaData.thumbnailUrl,
+        remoteUrl: mediaData.remoteUrl,
+        metadataJson: mediaData.metadataJson,
       },
       create: mediaData,
     });

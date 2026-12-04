@@ -20,7 +20,7 @@ import {
 } from "lucide-react-native";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { useMobileStore, type MediaFile } from "../../store/useMobileStore";
-import { buildMediaFileUrl } from "../../lib/api";
+import { resolveMediaFileUrl } from "../../lib/api";
 
 export interface ReelItemData extends MediaFile {
   isFavorite?: boolean;
@@ -271,7 +271,7 @@ export const ReelItem: React.FC<Props> = ({
 }) => {
   const { sessionToken } = useMobileStore();
 
-  const serverStreamUrl = buildMediaFileUrl(serverUrl, reel.path, sessionToken);
+  const serverStreamUrl = resolveMediaFileUrl(serverUrl, reel, sessionToken);
   const [useCaching, setUseCaching] = useState(true);
   // Media3 CacheDataSource requires true Content-Length on initial non-Range GET;
   // &full=1 bypasses the 8 MiB forcePartialForFull cap so SimpleCache doesn't truncate >8 MiB reels.

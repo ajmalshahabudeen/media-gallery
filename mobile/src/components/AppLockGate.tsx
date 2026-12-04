@@ -53,6 +53,17 @@ export function AppLockGate({ children }: { children: React.ReactNode }) {
     const sub = AppState.addEventListener("change", (next) => {
       const prev = appState.current;
       appState.current = next;
+      if (next === "background") {
+        // Strict adult control: reset active Reel feed back to local Reels on background
+        if (suppressLockCount === 0) {
+          useMobileStore.getState().resetActiveReelSource();
+        }
+      }
+      if (prev === "background" && next === "active") {
+        if (useMobileStore.getState().isAuthenticated) {
+          void useMobileStore.getState().fetchAdultPolicy();
+        }
+      }
       if (!appLockEnabled) return;
       if (authenticating.current || suppressLockCount > 0) return;
       if (prev === "background" && next === "active") {

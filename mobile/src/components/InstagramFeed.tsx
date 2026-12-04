@@ -13,7 +13,7 @@ import {
 } from "react-native";
 import { Play, Image as ImageIcon } from "lucide-react-native";
 import { MediaFile, useMobileStore } from "../store/useMobileStore";
-import { buildThumbnailUrl } from "../lib/api";
+import { resolveMediaThumbnailUrl } from "../lib/api";
 
 interface Props {
   files: MediaFile[];
@@ -43,7 +43,7 @@ function GridCell({
   const { serverUrl, sessionToken } = useMobileStore();
   const isVideo = file.type === "video";
   const isMiddle = index % COLS === 1;
-  const thumbUri = buildThumbnailUrl(serverUrl, file.path, sessionToken);
+  const thumbUri = resolveMediaThumbnailUrl(serverUrl, file, sessionToken);
 
   return (
     <TouchableOpacity

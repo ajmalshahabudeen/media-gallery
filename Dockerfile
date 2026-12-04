@@ -92,8 +92,10 @@ RUN mkdir -p /runtime/.next \
 FROM oven/bun:1.3.14-alpine AS runner
 WORKDIR /app
 
-RUN apk add --no-cache python3 py3-pillow ffmpeg nodejs openssl \
+RUN apk add --no-cache python3 py3-pillow py3-requests py3-aiohttp py3-click py3-pip ffmpeg nodejs openssl \
     && ln -sf /usr/bin/python3 /usr/bin/python \
+    && pip3 install --no-cache-dir --break-system-packages --no-deps https://github.com/scrazzz/redgifs/archive/refs/heads/main.zip \
+    && python3 -c "import redgifs; print('Installed redgifs:', redgifs.__version__)" \
     && mkdir -p /app/prisma_db
 
 ENV NEXT_TELEMETRY_DISABLED=1

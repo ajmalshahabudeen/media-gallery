@@ -14,7 +14,7 @@ import {
   Star,
 } from "lucide-react-native";
 import { MediaFile, useMobileStore } from "../../store/useMobileStore";
-import { buildThumbnailUrl } from "../../lib/api";
+import { resolveMediaThumbnailUrl } from "../../lib/api";
 
 interface Props {
   file: MediaFile;
@@ -33,7 +33,7 @@ function formatFileSize(bytes: number): string {
 export const MediaCard: React.FC<Props> = ({ file, onPress, viewMode = "grid" }) => {
   const { serverUrl, sessionToken, favorites, toggleFavorite } = useMobileStore();
   const isFavorite = favorites.some((f) => f.path === file.path);
-  const thumbnailUrl = buildThumbnailUrl(serverUrl, file.path, sessionToken);
+  const thumbnailUrl = resolveMediaThumbnailUrl(serverUrl, file, sessionToken);
 
   const handleFavoritePress = (e: any) => {
     e.stopPropagation();

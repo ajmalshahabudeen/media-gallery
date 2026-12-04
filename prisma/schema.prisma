@@ -24,10 +24,11 @@ model User {
   saveFolders   SaveFolder[]
   savedMedia    SavedMedia[]
 
-  role       String?
-  banned     Boolean?  @default(false)
-  banReason  String?
-  banExpires DateTime?
+  role        String?
+  banned      Boolean?  @default(false)
+  banReason   String?
+  banExpires  DateTime?
+  adultAccess String    @default("inherit") // "inherit" | "allowed" | "blocked"
 
   @@map("user")
 }
@@ -96,20 +97,27 @@ model MediaFolder {
 }
 
 model FavoriteMedia {
-  id         String   @id @default(cuid())
-  userId     String
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  path       String
-  name       String
-  folder     String
-  type       String
-  extension  String
-  size       Int      @default(0)
-  modifiedAt DateTime @default(now())
-  createdAt  DateTime @default(now())
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  path         String
+  name         String
+  folder       String
+  type         String
+  extension    String
+  size         Int      @default(0)
+  source       String   @default("local")
+  provider     String?
+  isAdult      Boolean  @default(false)
+  thumbnailUrl String?
+  remoteUrl    String?
+  metadataJson String?
+  modifiedAt   DateTime @default(now())
+  createdAt    DateTime @default(now())
 
   @@unique([userId, path])
   @@index([userId])
+  @@index([userId, isAdult])
   @@map("favorite_media")
 }
 
@@ -129,23 +137,40 @@ model SaveFolder {
 }
 
 model SavedMedia {
-  id         String             @id @default(cuid())
-  userId     String
-  user       User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  path       String
-  name       String
-  folder     String
-  type       String
-  extension  String
-  size       Int                @default(0)
-  mimeType   String             @default("video/mp4")
-  modifiedAt DateTime           @default(now())
-  createdAt  DateTime           @default(now())
-  folders    SavedMediaFolder[]
+  id           String             @id @default(cuid())
+  userId       String
+  user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  path         String
+  name         String
+  folder       String
+  type         String
+  extension    String
+  size         Int                @default(0)
+  mimeType     String             @default("video/mp4")
+  source       String             @default("local")
+  provider     String?
+  isAdult      Boolean            @default(false)
+  thumbnailUrl String?
+  remoteUrl    String?
+  metadataJson String?
+  modifiedAt   DateTime           @default(now())
+  createdAt    DateTime           @default(now())
+  folders      SavedMediaFolder[]
 
   @@unique([userId, path])
   @@index([userId])
+  @@index([userId, isAdult])
   @@map("saved_media")
+}
+
+model AdultControlConfig {
+  id                   String   @id @default("global")
+  adultFeaturesEnabled Boolean  @default(false)
+  providersJson        String   @default("{\"redgifs\":{\"enabled\":false}}")
+  updatedByUserId      String?
+  updatedAt            DateTime @updatedAt
+
+  @@map("adult_control_config")
 }
 
 model SavedMediaFolder {
