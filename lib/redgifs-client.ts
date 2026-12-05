@@ -97,11 +97,12 @@ async function callRedgifsPythonService(
   endpoint: string,
   cliAction: "feed" | "search" | "gif",
   params: Record<string, unknown>,
-  userToken?: string | null
+  userToken?: string | null,
+  userAgent?: string | null
 ): Promise<RedgifsFeedResult> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && k !== "userToken") {
+    if (v !== undefined && v !== null && k !== "userToken" && k !== "userAgent") {
       qs.set(k, String(v));
     }
   }
@@ -109,6 +110,9 @@ async function callRedgifsPythonService(
   const headers: Record<string, string> = { Accept: "application/json" };
   if (userToken) {
     headers["X-Redgifs-Token"] = userToken;
+  }
+  if (userAgent) {
+    headers["X-Redgifs-User-Agent"] = userAgent;
   }
 
   try {
@@ -136,7 +140,11 @@ async function callRedgifsPythonService(
     if (!isConnErr) {
       throw err;
     }
-    return runPythonCli(cliAction, { ...params, userToken: userToken || undefined });
+    return runPythonCli(cliAction, {
+      ...params,
+      userToken: userToken || undefined,
+      userAgent: userAgent || undefined,
+    });
   }
 }
 
@@ -145,6 +153,7 @@ export async function fetchRedgifsFeed(opts: {
   page?: number;
   count?: number;
   userToken?: string | null;
+  userAgent?: string | null;
 }): Promise<RedgifsFeedResult> {
   const mode = opts.mode || "trending";
   const page = Math.max(1, opts.page || 1);
@@ -162,7 +171,8 @@ export async function fetchRedgifsFeed(opts: {
     "/feed",
     "feed",
     { mode, page, count },
-    opts.userToken
+    opts.userToken,
+    opts.userAgent
   );
 
   if (cacheKey && Array.isArray(data.items) && data.items.length > 0) {
@@ -178,6 +188,7 @@ export async function searchRedgifs(opts: {
   page?: number;
   count?: number;
   userToken?: string | null;
+  userAgent?: string | null;
 }): Promise<RedgifsFeedResult> {
   const q = (opts.q || "").trim();
   const mode = opts.mode || "gifs";
@@ -197,7 +208,8 @@ export async function searchRedgifs(opts: {
     "/search",
     "search",
     { q, mode, order, page, count },
-    opts.userToken
+    opts.userToken,
+    opts.userAgent
   );
 
   if (cacheKey) {

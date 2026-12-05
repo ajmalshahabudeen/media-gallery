@@ -209,7 +209,11 @@ interface MobileState {
   resetActiveReelSource: () => void;
   refreshRedgifsSession: () => Promise<RedgifsSessionState>;
   connectRedgifsGuest: () => Promise<{ success: boolean; error?: string }>;
-  saveRedgifsAccount: (token: string, username?: string | null) => Promise<void>;
+  saveRedgifsAccount: (
+    token: string,
+    username?: string | null,
+    userAgent?: string | null
+  ) => Promise<void>;
   disconnectRedgifs: () => Promise<void>;
 
   initApp: () => Promise<void>;
@@ -437,7 +441,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
   },
   connectRedgifsGuest: async () => {
     try {
-      const res = await apiFetch("/api/redgifs/feed?mode=trending&page=1&limit=1");
+      const res = await apiFetch("/api/redgifs/feed?mode=trending&page=1&limit=10");
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         return {
@@ -455,8 +459,8 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       };
     }
   },
-  saveRedgifsAccount: async (token, username) => {
-    const next = await saveRedgifsAccountSession(token, username);
+  saveRedgifsAccount: async (token, username, userAgent) => {
+    const next = await saveRedgifsAccountSession(token, username, userAgent);
     set({ redgifsSession: next });
   },
   disconnectRedgifs: async () => {

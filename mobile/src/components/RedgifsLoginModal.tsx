@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -9,8 +9,9 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { Flame, KeyRound, RefreshCw, X } from "lucide-react-native";
+import { Flame, KeyRound, RefreshCw, RotateCcw, UserCheck, X } from "lucide-react-native";
 import { useMobileStore } from "../store/useMobileStore";
+import { extractRedgifsUsername, isGuestRedgifsToken } from "../lib/redgifs-jwt";
 
 let NativeWebView: React.ComponentType<any> | null = null;
 try {
@@ -30,51 +31,138 @@ const TOKEN_CAPTURE_SCRIPT = `
   if (window.__mediaGalleryRedgifsHooked) return;
   window.__mediaGalleryRedgifsHooked = true;
 
+  var mountTime = Date.now();
+  var baselineToken = null;
+  var baselineSettled = false;
+  var reportedTokens = {};
+
   function looksLikeJwt(val) {
     return typeof val === "string" && val.split(".").length === 3 && val.length > 40;
   }
 
-  function decodeJwtSub(jwt) {
+  function decodePayload(jwt) {
     try {
       var parts = jwt.split(".");
-      if (parts.length !== 3) return null;
-      var payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      return payload && (payload.username || payload.sub || payload.name || null);
+      if (parts.length !== 3 || !parts[1]) return null;
+      var norm = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+      var pad = norm + "====".slice((norm.length % 4) || 4);
+      var str = atob(pad);
+      return JSON.parse(str);
     } catch (e) {
       return null;
     }
   }
 
-  function reportToken(token, source) {
+  function isGuestPayload(payload) {
+    if (!payload || typeof payload !== "object") return true;
+    if (payload.anonymous === true || payload.isGuest === true) return true;
+    var sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+    var subLow = sub.toLowerCase();
+    if (
+      subLow.indexOf("client/") === 0 ||
+      subLow.indexOf("temporary") !== -1 ||
+      subLow.indexOf("guest") !== -1 ||
+      subLow === "anon" ||
+      subLow === "anonymous"
+    ) {
+      return true;
+    }
+    var hasIdentity =
+      (typeof payload.username === "string" && payload.username.trim().length > 0) ||
+      (typeof payload.email === "string" && payload.email.trim().length > 0) ||
+      (typeof payload.name === "string" && payload.name.trim().length > 0) ||
+      sub.length > 0;
+    return !hasIdentity;
+  }
+
+  function extractUser(payload) {
+    if (!payload) return null;
+    if (typeof payload.username === "string" && payload.username.trim()) return payload.username.trim();
+    if (typeof payload.name === "string" && payload.name.trim()) return payload.name.trim();
+    if (typeof payload.sub === "string" && payload.sub.trim()) {
+      return payload.sub.trim().replace(/^user\\//i, "");
+    }
+    return null;
+  }
+
+  function inspectToken(raw, source) {
+    if (!raw || typeof raw !== "string") return;
+    var token = raw.replace(/^Bearer\\s+/i, "").trim();
     if (!looksLikeJwt(token)) return;
-    try {
-      var sub = decodeJwtSub(token);
-      if (sub && String(sub).toLowerCase().indexOf("temporary") !== -1) {
-        return;
+    var payload = decodePayload(token);
+    if (isGuestPayload(payload)) {
+      return;
+    }
+
+    if (!baselineSettled && Date.now() - mountTime < 1800) {
+      if (!baselineToken) {
+        baselineToken = token;
+        try {
+          window.ReactNativeWebView && window.ReactNativeWebView.postMessage(
+            JSON.stringify({
+              type: "REDGIFS_EXISTING_ACCOUNT",
+              token: token,
+              username: extractUser(payload),
+              userAgent: navigator.userAgent || "",
+              source: source
+            })
+          );
+        } catch (e) {}
       }
+      return;
+    }
+
+    if (reportedTokens[token]) return;
+    reportedTokens[token] = true;
+
+    try {
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(
-        JSON.stringify({ type: "REDGIFS_TOKEN", token: token, username: sub, source: source })
+        JSON.stringify({
+          type: "REDGIFS_TOKEN",
+          token: token,
+          username: extractUser(payload),
+          userAgent: navigator.userAgent || "",
+          source: source,
+          isFreshLogin: token !== baselineToken
+        })
       );
     } catch (e) {}
   }
 
-  function scanStorage() {
+  function extractFromObject(obj, prefix) {
+    if (!obj || typeof obj !== "object") return;
+    var keys = ["token", "accessToken", "access_token", "jwt", "authToken"];
+    for (var i = 0; i < keys.length; i++) {
+      var val = obj[keys[i]];
+      if (looksLikeJwt(val)) {
+        inspectToken(val, prefix + "." + keys[i]);
+      }
+    }
+  }
+
+  function scanStorageObj(store, storeName) {
     try {
-      for (var i = 0; i < window.localStorage.length; i++) {
-        var k = window.localStorage.key(i);
-        var v = k ? window.localStorage.getItem(k) : null;
+      for (var i = 0; i < store.length; i++) {
+        var k = store.key(i);
+        var v = k ? store.getItem(k) : null;
         if (!v) continue;
         if (looksLikeJwt(v)) {
-          reportToken(v, "localStorage:" + k);
+          inspectToken(v, storeName + ":" + k);
         } else if (v.indexOf("{") === 0) {
           try {
-            var obj = JSON.parse(v);
-            var candidate = obj && (obj.token || obj.accessToken || obj.access_token || obj.jwt);
-            if (looksLikeJwt(candidate)) reportToken(candidate, "localStorage:" + k);
+            extractFromObject(JSON.parse(v), storeName + ":" + k);
           } catch (e) {}
         }
       }
     } catch (e) {}
+  }
+
+  function scanAll() {
+    scanStorageObj(window.localStorage, "localStorage");
+    scanStorageObj(window.sessionStorage, "sessionStorage");
+    if (!baselineSettled && Date.now() - mountTime >= 1800) {
+      baselineSettled = true;
+    }
   }
 
   var origFetch = window.fetch;
@@ -89,15 +177,41 @@ const TOKEN_CAPTURE_SCRIPT = `
           auth = hdrs.Authorization || hdrs.authorization;
         }
         if (typeof auth === "string" && auth.toLowerCase().indexOf("bearer ") === 0) {
-          reportToken(auth.slice(7).trim(), "fetch");
+          inspectToken(auth, "fetch.req");
         }
       } catch (e) {}
-      return origFetch.apply(this, arguments);
+      var p = origFetch.apply(this, arguments);
+      try {
+        var urlStr = typeof input === "string" ? input : (input && input.url) || "";
+        if (urlStr.indexOf("api.redgifs.com") !== -1 && urlStr.indexOf("/auth/temporary") === -1) {
+          p.then(function(resp) {
+            try {
+              resp.clone().json().then(function(body) {
+                extractFromObject(body, "fetch.resp");
+              }).catch(function() {});
+            } catch (e) {}
+          }).catch(function() {});
+        }
+      } catch (e) {}
+      return p;
     };
   }
 
-  setInterval(scanStorage, 1500);
-  setTimeout(scanStorage, 600);
+  if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+    var origSetHeader = window.XMLHttpRequest.prototype.setRequestHeader;
+    window.XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+      try {
+        if (String(name).toLowerCase() === "authorization" && typeof value === "string") {
+          inspectToken(value, "xhr.req");
+        }
+      } catch (e) {}
+      return origSetHeader.apply(this, arguments);
+    };
+  }
+
+  setInterval(scanAll, 1200);
+  setTimeout(scanAll, 400);
+  setTimeout(function() { baselineSettled = true; }, 1900);
 })();
 true;
 `;
@@ -105,11 +219,25 @@ true;
 export function RedgifsLoginModal({ visible, onClose }: Props) {
   const { saveRedgifsAccount, connectRedgifsGuest } = useMobileStore();
   const webViewRef = useRef<any>(null);
+  const completedRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [guestBusy, setGuestBusy] = useState(false);
+  const [existingAccount, setExistingAccount] = useState<{
+    token: string;
+    username: string | null;
+    userAgent: string | null;
+  } | null>(null);
   const [statusNote, setStatusNote] = useState(
-    "Sign in on RedGifs below, or use a Guest Session via scrazzz/redgifs temporary token."
+    "Sign in to your RedGifs account below, or connect with a Guest Session."
   );
+
+  useEffect(() => {
+    if (visible) {
+      completedRef.current = false;
+      setExistingAccount(null);
+      setStatusNote("Sign in to your RedGifs account below, or connect with a Guest Session.");
+    }
+  }, [visible]);
 
   const webUrl = useMemo(() => "https://www.redgifs.com/login", []);
 
@@ -128,19 +256,68 @@ export function RedgifsLoginModal({ visible, onClose }: Props) {
     }
   };
 
+  const handleResetBrowser = () => {
+    setExistingAccount(null);
+    completedRef.current = false;
+    webViewRef.current?.injectJavaScript?.(`
+      try { window.localStorage.clear(); } catch (e) {}
+      try { window.sessionStorage.clear(); } catch (e) {}
+      try {
+        document.cookie.split(";").forEach(function(c) {
+          document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date(0).toUTCString() + ";path=/");
+        });
+      } catch (e) {}
+      window.location.href = "https://www.redgifs.com/login";
+      true;
+    `);
+    setStatusNote("Cleared RedGifs WebView session. Sign in below.");
+  };
+
+  const handleUseDetectedAccount = async (
+    token: string,
+    username: string | null,
+    userAgent: string | null
+  ) => {
+    if (completedRef.current || isGuestRedgifsToken(token)) return;
+    completedRef.current = true;
+    try {
+      const resolvedName = username || extractRedgifsUsername(token);
+      await saveRedgifsAccount(token, resolvedName, userAgent);
+      setStatusNote("RedGifs account connected!");
+      Alert.alert(
+        "RedGifs Signed In",
+        resolvedName
+          ? `Signed in to RedGifs as ${resolvedName}.`
+          : "Signed in to your RedGifs account."
+      );
+      onClose();
+    } catch {
+      completedRef.current = false;
+    }
+  };
+
   const handleMessage = async (event: { nativeEvent: { data: string } }) => {
     try {
       const msg = JSON.parse(event.nativeEvent.data);
-      if (msg?.type === "REDGIFS_TOKEN" && typeof msg.token === "string") {
-        await saveRedgifsAccount(msg.token, typeof msg.username === "string" ? msg.username : null);
-        setStatusNote("RedGifs session captured!");
-        Alert.alert(
-          "RedGifs Signed In",
-          msg.username
-            ? `Captured RedGifs session for ${msg.username}.`
-            : "Captured RedGifs account token."
-        );
-        onClose();
+      const token = typeof msg?.token === "string" ? msg.token : "";
+      if (!token || isGuestRedgifsToken(token)) {
+        return;
+      }
+
+      const username = typeof msg.username === "string" ? msg.username : null;
+      const userAgent = typeof msg.userAgent === "string" ? msg.userAgent : null;
+
+      if (msg.type === "REDGIFS_EXISTING_ACCOUNT") {
+        setExistingAccount({ token, username, userAgent });
+        return;
+      }
+
+      if (msg.type === "REDGIFS_TOKEN") {
+        if (!msg.isFreshLogin) {
+          setExistingAccount({ token, username, userAgent });
+          return;
+        }
+        await handleUseDetectedAccount(token, username, userAgent);
       }
     } catch {
       // ignore non-JSON WebView messages
@@ -158,6 +335,13 @@ export function RedgifsLoginModal({ visible, onClose }: Props) {
           <View style={styles.headerActions}>
             <TouchableOpacity
               style={styles.iconBtn}
+              onPress={handleResetBrowser}
+              accessibilityLabel="Clear browser session"
+            >
+              <RotateCcw size={17} color="#d4d4d4" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.iconBtn}
               onPress={() => webViewRef.current?.reload?.()}
             >
               <RefreshCw size={18} color="#d4d4d4" />
@@ -170,6 +354,28 @@ export function RedgifsLoginModal({ visible, onClose }: Props) {
 
         <View style={styles.banner}>
           <Text style={styles.bannerText}>{statusNote}</Text>
+          {existingAccount ? (
+            <View style={styles.existingBar}>
+              <TouchableOpacity
+                style={styles.useAccountBtn}
+                onPress={() =>
+                  void handleUseDetectedAccount(
+                    existingAccount.token,
+                    existingAccount.username,
+                    existingAccount.userAgent
+                  )
+                }
+              >
+                <UserCheck size={14} color="#000000" />
+                <Text style={styles.useAccountText}>
+                  Use {existingAccount.username || "Existing Account"}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.switchBtn} onPress={handleResetBrowser}>
+                <Text style={styles.switchBtnText}>Switch</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
           <TouchableOpacity
             style={styles.guestBtn}
             onPress={() => void handleGuestConnect()}
@@ -264,6 +470,38 @@ const styles = StyleSheet.create({
   bannerText: {
     fontSize: 12,
     color: "#a3a3a3",
+  },
+  existingBar: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  useAccountBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#fda4af",
+    borderRadius: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+  },
+  useAccountText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#000000",
+  },
+  switchBtn: {
+    backgroundColor: "#262626",
+    borderRadius: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 14,
+    justifyContent: "center",
+  },
+  switchBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#fafafa",
   },
   guestBtn: {
     flexDirection: "row",

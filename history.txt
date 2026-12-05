@@ -1356,3 +1356,30 @@ Status: Completed.
    - `bun run lint` (`eslint . --no-warn-ignored`): 0 errors.
    - `bun run build` (`next build`): 41/41 static/dynamic routes compiled with 0 errors.
 Status: Completed (pending native APK rebuild for `react-native-webview` and Docker container rebuild/manual UI testing).
+
+
+[2026-12-05] Request 146:
+User requested fixes for two runtime bugs on the mobile app:
+1. `RedGifs Connection Failed: session is not of type aiohttp.ClientSession` when connecting to RedGifs.
+2. `RedGifs Login` WebView automatically capturing the guest session on page load without letting the user sign in.
+Changes:
+1. Fixed upstream `scrazzz/redgifs` `session` bug and live API breakages in `scripts/redgifs_service.py`:
+   - Inspected `redgifs/http.py` inside `media_gallery_app` and confirmed upstream `AsyncHttp.__init__` has `if session is not None and session is not isinstance(session, aiohttp.ClientSession):` (identity check against `True`), so passing any `session=...` to `AsyncRedgifsAPI()` throws `RuntimeError`. Removed `session=session` from `AsyncRedgifsAPI()` calls in `get_guest_token` and `build_api`, and closed temporary API instances cleanly with `try/finally: await api.close()`.
+   - Removed dead `build_api` call in `handle_stream` and fixed Python catches to `(RedgifsHTTPException, RedGifsError, Exception)` because `RedGifsError`/`HTTPException` inherit from `BaseException`.
+   - Fixed live RedGifs v2 API differences discovered inside the container: replaced removed `get_trending_gifs()` (404) with `search_gifs(..., order=Order.trending, count=max(safe_count, 20))` plus `get_top_this_week` fallback; replaced removed `get_trending_tags()` (404) with `get_tags()` sorted by count; handled `search_niches("a")` dict output.
+   - Added optional `user_agent` (`X-Redgifs-User-Agent`) forwarding in `scripts/redgifs_service.py`, `lib/redgifs-client.ts`, `app/api/redgifs/feed/route.ts`, and `app/api/redgifs/search/route.ts` so WebView user JWTs (`valid_agent`) keep matching user-agent headers.
+2. Fixed WebView guest auto-capture in `mobile/`:
+   - Added `mobile/src/lib/redgifs-jwt.ts` + `mobile/src/lib/redgifs-jwt.test.ts` (`decodeRedgifsJwtPayload`, `isGuestRedgifsPayload`, `isGuestRedgifsToken`, `extractRedgifsUsername`) to filter out RedGifs `/v2/auth/temporary` JWTs (`sub` starting with `client/`, `temporary`, `guest`, `anonymous`, or missing identity).
+   - Updated `mobile/src/lib/redgifs-auth.ts` and `mobile/src/lib/api.ts` to reject guest tokens in `saveRedgifsAccountSession`, auto-purge stale guest tokens previously saved as `"account"` inside `loadRedgifsSession()`, persist `userAgent`, and attach `X-Redgifs-User-Agent` in `apiFetch`.
+   - Updated `mobile/src/store/useMobileStore.ts` (`connectRedgifsGuest()` query `limit=10` instead of `limit=1`).
+   - Rewrote `mobile/src/components/RedgifsLoginModal.tsx` to ignore guest `client/...` tokens, capture `navigator.userAgent`, separate pre-existing WebView sessions (`REDGIFS_EXISTING_ACCOUNT` with `"Use <user>"` / `"Switch"` prompt) from fresh sign-ins (`isFreshLogin`), and provide a `"Reset / Clear Browser"` header action.
+3. Updated `docs.md` in `scripts/`, `lib/`, `mobile/src/lib/`, and `mobile/src/components/`.
+4. Verification:
+   - Live container test in `media_gallery_app`: `feed trending: 5 auth: guest`, `feed top7: 5 first_id: dimpledauthorizedanemoneshrimp`, `suggest empty: 25`, `niche empty: 20`, `search anime: 3` (`LIVE_EXIT:0`).
+   - `python -m py_compile scripts/redgifs_service.py`: exited 0.
+   - `bun test`: 51 pass, 0 fail across 11 files (`161 expect()` calls).
+   - `bun run --cwd mobile lint` (`tsc --noEmit`): 0 errors.
+   - `bun run lint` (`eslint . --no-warn-ignored`): 0 errors.
+   - `bun run build` (`next build`): 41/41 routes built, `BUILD_EXIT:0`.
+   - `COMPOSE_BAKE=false BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker compose build web` blocked at `FROM oven/bun:1.3.14-alpine` (`auth.docker.io` `x509: certificate signed by unknown authority`), so running container `media_gallery_app` still has the older `scripts/redgifs_service.py` until rebuilt in a working TLS/clock environment.
+Status: Completed code fixes & checks (Docker rebuild and mobile reload/rebuild needed on user machine).

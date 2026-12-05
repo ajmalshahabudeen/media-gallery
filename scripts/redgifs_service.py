@@ -140,36 +140,59 @@ class RedgifsServiceRuntime:
             ):
                 return self._guest_token
 
-            session = await self.ensure_session()
-            api = AsyncRedgifsAPI(session=session)
-            await api.login()
-            auth_header = api.http.headers.get("authorization", "")
-            token = auth_header.replace("Bearer ", "").strip()
-            if not token:
-                raise RuntimeError("RedGifs temporary token login returned empty token")
-            self._guest_token = token
-            self._guest_token_at = now
-            return token
+            # Note: Do NOT pass `session=` to AsyncRedgifsAPI — scrazzz/redgifs has
+            # `if session is not None and session is not isinstance(...)` which raises RuntimeError.
+            api = AsyncRedgifsAPI()
+            try:
+                await api.login()
+                auth_header = api.http.headers.get("authorization", "")
+                token = auth_header.replace("Bearer ", "").strip()
+                if not token:
+                    raise RuntimeError("RedGifs temporary token login returned empty token")
+                self._guest_token = token
+                self._guest_token_at = now
+                return token
+            finally:
+                await api.close()
 
-    async def build_api(self, user_token: Optional[str] = None, force_guest_refresh: bool = False) -> tuple[Any, str]:
+    async def build_api(
+        self,
+        user_token: Optional[str] = None,
+        force_guest_refresh: bool = False,
+        user_agent: Optional[str] = None,
+    ) -> tuple[Any, str]:
         if AsyncRedgifsAPI is None:
             raise RuntimeError(f"redgifs Python package is not installed: {_IMPORT_ERROR}")
 
-        session = await self.ensure_session()
-        api = AsyncRedgifsAPI(session=session)
+        api = AsyncRedgifsAPI()
         cleaned = (user_token or "").strip()
         if cleaned:
             if cleaned.lower().startswith("bearer "):
                 cleaned = cleaned[7:].strip()
             api.http.headers["authorization"] = f"Bearer {cleaned}"
+            if user_agent and user_agent.strip():
+                api.http.headers["User-Agent"] = user_agent.strip()
             return api, "account"
 
-        token = await self.get_guest_token(force_refresh=force_guest_refresh)
+        try:
+            token = await self.get_guest_token(force_refresh=force_guest_refresh)
+        except Exception:
+            await api.close()
+            raise
         api.http.headers["authorization"] = f"Bearer {token}"
         return api, "guest"
 
-    async def run_with_auth(self, user_token: Optional[str], fn):
-        api, auth_mode = await self.build_api(user_token=user_token, force_guest_refresh=False)
+    async def run_with_auth(
+        self,
+        user_token: Optional[str],
+        fn,
+        user_agent: Optional[str] = None,
+    ):
+        api, auth_mode = await self.build_api(
+            user_token=user_token,
+            force_guest_refresh=False,
+            user_agent=user_agent,
+        )
         try:
             data = await fn(api)
             return data, auth_mode
@@ -179,9 +202,14 @@ class RedgifsServiceRuntime:
                 # If a user WebView token expired or was rejected, fall back to scrazzz/redgifs login()
                 fallback_mode = "guest_fallback" if auth_mode == "account" else "guest"
                 api_fb, _ = await self.build_api(user_token=None, force_guest_refresh=True)
-                data = await fn(api_fb)
-                return data, fallback_mode
+                try:
+                    data = await fn(api_fb)
+                    return data, fallback_mode
+                finally:
+                    await api_fb.close()
             raise
+        finally:
+            await api.close()
 
     async def fetch_feed(
         self,
@@ -190,6 +218,7 @@ class RedgifsServiceRuntime:
         page: int = 1,
         count: int = DEFAULT_COUNT,
         user_token: Optional[str] = None,
+        user_agent: Optional[str] = None,
     ) -> Dict[str, Any]:
         safe_page = max(1, int(page))
         safe_count = min(MAX_COUNT, max(1, int(count)))
@@ -211,21 +240,28 @@ class RedgifsServiceRuntime:
                 "latest": Order.LATEST.value,
             }.get(normalized_mode, Order.TRENDING.value)
 
+            # RedGifs strips boosted/filtered slots out of small counts; request >= 20 so trending never returns 0 items
+            upstream_count = max(safe_count, 20)
             raw = await api.http.request(
                 Route(
                     "GET",
                     "/v2/gifs/search?type=g&order={order}&count={count}&page={page}",
                     order=order_val,
-                    count=safe_count,
+                    count=upstream_count,
                     page=safe_page,
                 )
             )
             parsed = parse_search(normalized_mode, raw, MediaType.GIF)
-            items = [serialize_gif(g) for g in parsed.gifs]
+            items = [serialize_gif(g) for g in parsed.gifs][:safe_count]
             if not items and normalized_mode == "trending" and safe_page == 1:
-                trending = await api.get_trending_gifs()
-                items = [serialize_gif(g) for g in trending]
-                return {"items": items, "page": 1, "pages": 1, "total": len(items)}
+                top_res = await api.get_top_this_week(count=max(safe_count, 20), page=1, type=MediaType.GIF)
+                items = [serialize_gif(g) for g in top_res.gifs][:safe_count]
+                return {
+                    "items": items,
+                    "page": top_res.page,
+                    "pages": top_res.pages,
+                    "total": top_res.total,
+                }
             return {
                 "items": items,
                 "page": parsed.page,
@@ -233,7 +269,7 @@ class RedgifsServiceRuntime:
                 "total": parsed.total,
             }
 
-        payload, auth_mode = await self.run_with_auth(user_token, _op)
+        payload, auth_mode = await self.run_with_auth(user_token, _op, user_agent=user_agent)
         payload["authMode"] = auth_mode
         payload["mode"] = normalized_mode
         return payload
@@ -247,6 +283,7 @@ class RedgifsServiceRuntime:
         page: int = 1,
         count: int = DEFAULT_COUNT,
         user_token: Optional[str] = None,
+        user_agent: Optional[str] = None,
     ) -> Dict[str, Any]:
         q = (query or "").strip()
         safe_page = max(1, int(page))
@@ -257,11 +294,29 @@ class RedgifsServiceRuntime:
         async def _op(api: Any) -> Dict[str, Any]:
             if search_mode == "suggest":
                 if not q:
-                    trending_tags = await api.get_trending_tags()
-                    return {"suggestions": trending_tags[:25], "items": []}
+                    all_tags = await api.get_tags()
+                    sorted_tags = sorted(
+                        all_tags,
+                        key=lambda t: int(t.get("count", 0) or 0),
+                        reverse=True,
+                    )
+                    return {
+                        "suggestions": [
+                            {"name": t.get("name", ""), "count": int(t.get("count", 0) or 0)}
+                            for t in sorted_tags[:25]
+                            if t.get("name")
+                        ],
+                        "items": [],
+                    }
                 suggestions = await api.fetch_tag_suggestions(q)
                 return {
-                    "suggestions": [{"name": s.name, "count": s.count} for s in suggestions],
+                    "suggestions": [
+                        {
+                            "name": s["text"] if isinstance(s, dict) else s.name,
+                            "count": int((s.get("gifs") if isinstance(s, dict) else s.count) or 0),
+                        }
+                        for s in suggestions[:25]
+                    ],
                     "items": [],
                 }
 
@@ -294,17 +349,18 @@ class RedgifsServiceRuntime:
 
             if search_mode == "niche":
                 if not q:
-                    niches_res = await api.search_niches("", order=NicheOrder.SUBSCRIBERS, count=20, page=1)
+                    niches_res = await api.search_niches("a", order=NicheOrder.SUBSCRIBERS, count=20, page=1)
+                    raw_niches = niches_res["niches"] if isinstance(niches_res, dict) else niches_res.niches
                     return {
                         "niches": [
                             {
-                                "id": n.id,
-                                "name": n.name,
-                                "gifs": n.gifs,
-                                "subscribers": n.subscribers,
-                                "thumbnail": n.thumbnail,
+                                "id": n["id"] if isinstance(n, dict) else n.id,
+                                "name": n["name"] if isinstance(n, dict) else n.name,
+                                "gifs": int((n.get("gifs") if isinstance(n, dict) else n.gifs) or 0),
+                                "subscribers": int((n.get("subscribers") if isinstance(n, dict) else n.subscribers) or 0),
+                                "thumbnail": n.get("thumbnail") if isinstance(n, dict) else n.thumbnail,
                             }
-                            for n in niches_res.niches
+                            for n in raw_niches
                         ],
                         "items": [],
                     }
@@ -351,16 +407,21 @@ class RedgifsServiceRuntime:
                     "total": parsed.total,
                 }
 
-        payload, auth_mode = await self.run_with_auth(user_token, _op)
+        payload, auth_mode = await self.run_with_auth(user_token, _op, user_agent=user_agent)
         payload["authMode"] = auth_mode
         return payload
 
-    async def get_single_gif(self, gif_id: str, user_token: Optional[str] = None) -> Dict[str, Any]:
+    async def get_single_gif(
+        self,
+        gif_id: str,
+        user_token: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
         async def _op(api: Any) -> Dict[str, Any]:
             gif = await api.get_gif(gif_id)
             return {"item": serialize_gif(gif)}
 
-        payload, auth_mode = await self.run_with_auth(user_token, _op)
+        payload, auth_mode = await self.run_with_auth(user_token, _op, user_agent=user_agent)
         payload["authMode"] = auth_mode
         return payload
 
@@ -378,9 +439,16 @@ async def handle_feed(request: web.Request) -> web.Response:
         page = int(request.query.get("page", "1"))
         count = int(request.query.get("count", str(DEFAULT_COUNT)))
         user_token = request.headers.get("X-Redgifs-Token")
-        data = await runtime.fetch_feed(mode=mode, page=page, count=count, user_token=user_token)
+        user_agent = request.headers.get("X-Redgifs-User-Agent")
+        data = await runtime.fetch_feed(
+            mode=mode,
+            page=page,
+            count=count,
+            user_token=user_token,
+            user_agent=user_agent,
+        )
         return web.json_response(data)
-    except Exception as exc:
+    except (RedgifsHTTPException, RedGifsError, Exception) as exc:
         return web.json_response({"error": str(exc)}, status=502)
 
 
@@ -392,11 +460,18 @@ async def handle_search(request: web.Request) -> web.Response:
         page = int(request.query.get("page", "1"))
         count = int(request.query.get("count", str(DEFAULT_COUNT)))
         user_token = request.headers.get("X-Redgifs-Token")
+        user_agent = request.headers.get("X-Redgifs-User-Agent")
         data = await runtime.search_content(
-            query=q, mode=mode, order=order, page=page, count=count, user_token=user_token
+            query=q,
+            mode=mode,
+            order=order,
+            page=page,
+            count=count,
+            user_token=user_token,
+            user_agent=user_agent,
         )
         return web.json_response(data)
-    except Exception as exc:
+    except (RedgifsHTTPException, RedGifsError, Exception) as exc:
         return web.json_response({"error": str(exc)}, status=502)
 
 
@@ -406,9 +481,10 @@ async def handle_gif(request: web.Request) -> web.Response:
         return web.json_response({"error": "Missing id"}, status=400)
     try:
         user_token = request.headers.get("X-Redgifs-Token")
-        data = await runtime.get_single_gif(gif_id, user_token=user_token)
+        user_agent = request.headers.get("X-Redgifs-User-Agent")
+        data = await runtime.get_single_gif(gif_id, user_token=user_token, user_agent=user_agent)
         return web.json_response(data)
-    except Exception as exc:
+    except (RedgifsHTTPException, RedGifsError, Exception) as exc:
         return web.json_response({"error": str(exc)}, status=502)
 
 
@@ -417,10 +493,10 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
     if not raw_url or not is_allowed_redgifs_url(raw_url):
         return web.json_response({"error": "Invalid RedGifs media URL"}, status=400)
 
-    user_token = request.headers.get("X-Redgifs-Token")
-    api, _ = await runtime.build_api(user_token=user_token)
+    pkg_version = getattr(redgifs, "__version__", "2.4.0") if redgifs else "2.4.0"
+    default_ua = f"redgifs (https://github.com/scrazzz/redgifs {pkg_version}) Python/{sys.version[:3]}"
     upstream_headers: Dict[str, str] = {
-        "User-Agent": api.http.headers.get("User-Agent", "redgifs/2.4.0"),
+        "User-Agent": default_ua,
         "Referer": "https://www.redgifs.com/",
         "Origin": "https://www.redgifs.com",
     }
@@ -480,12 +556,14 @@ def create_app() -> web.Application:
 async def run_cli(action: str, params: Dict[str, Any]) -> Dict[str, Any]:
     try:
         user_token = params.get("userToken")
+        user_agent = params.get("userAgent")
         if action == "feed":
             return await runtime.fetch_feed(
                 mode=str(params.get("mode", "trending")),
                 page=int(params.get("page", 1)),
                 count=int(params.get("count", DEFAULT_COUNT)),
                 user_token=user_token,
+                user_agent=user_agent,
             )
         if action == "search":
             return await runtime.search_content(
@@ -495,9 +573,14 @@ async def run_cli(action: str, params: Dict[str, Any]) -> Dict[str, Any]:
                 page=int(params.get("page", 1)),
                 count=int(params.get("count", DEFAULT_COUNT)),
                 user_token=user_token,
+                user_agent=user_agent,
             )
         if action == "gif":
-            return await runtime.get_single_gif(str(params.get("id", "")), user_token=user_token)
+            return await runtime.get_single_gif(
+                str(params.get("id", "")),
+                user_token=user_token,
+                user_agent=user_agent,
+            )
         raise ValueError(f"Unknown action: {action}")
     finally:
         await runtime.close()

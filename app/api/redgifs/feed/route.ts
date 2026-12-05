@@ -17,6 +17,7 @@ export async function GET(request: NextRequest) {
   const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
   const limit = Math.min(60, Math.max(1, parseInt(searchParams.get("limit") || "30", 10) || 30));
   const userToken = request.headers.get("x-redgifs-token");
+  const userAgent = request.headers.get("x-redgifs-user-agent");
 
   try {
     if (mode === "favorites") {
@@ -85,7 +86,7 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    const res = await fetchRedgifsFeed({ mode, page, count: limit, userToken });
+    const res = await fetchRedgifsFeed({ mode, page, count: limit, userToken, userAgent });
     const videos = await attachUserFlagsToRedgifsItems(guard.userId, res.items || []);
 
     return NextResponse.json({
