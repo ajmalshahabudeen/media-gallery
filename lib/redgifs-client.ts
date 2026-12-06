@@ -38,6 +38,14 @@ export interface RedgifsFeedResult {
   mode?: string;
   suggestions?: { name: string; count: number }[];
   niches?: { id: string; name: string; gifs: number; subscribers: number; thumbnail?: string }[];
+  creators?: {
+    username: string;
+    name?: string | null;
+    verified?: boolean;
+    followers?: number;
+    gifs?: number;
+    thumbnail?: string | null;
+  }[];
   creator?: {
     username: string;
     name?: string | null;
@@ -201,7 +209,13 @@ export async function searchRedgifs(opts: {
     : `redgifs:search:${mode}:${order}:${page}:${count}:${q.toLowerCase()}`;
   if (cacheKey) {
     const cached = await getCache<RedgifsFeedResult>(cacheKey);
-    if (cached) return cached;
+    const hasCachedData =
+      cached &&
+      ((cached.items?.length ?? 0) > 0 ||
+        (cached.suggestions?.length ?? 0) > 0 ||
+        (cached.niches?.length ?? 0) > 0 ||
+        (cached.creators?.length ?? 0) > 0);
+    if (hasCachedData && cached) return cached;
   }
 
   const data = await callRedgifsPythonService(
@@ -212,7 +226,12 @@ export async function searchRedgifs(opts: {
     opts.userAgent
   );
 
-  if (cacheKey) {
+  const hasResultData =
+    (data.items?.length ?? 0) > 0 ||
+    (data.suggestions?.length ?? 0) > 0 ||
+    (data.niches?.length ?? 0) > 0 ||
+    (data.creators?.length ?? 0) > 0;
+  if (cacheKey && hasResultData) {
     await setCache(cacheKey, data, 180);
   }
   return data;

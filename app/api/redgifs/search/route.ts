@@ -6,7 +6,7 @@ import { attachUserFlagsToRedgifsItems } from "@/lib/redgifs-mapper";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// GET /api/redgifs/search?q=...&mode=gifs|creator|niche|suggest&order=trending&page=1&limit=30
+// GET /api/redgifs/search?q=...&mode=gifs|creator|creators|niche|niches|suggest&order=trending&page=1&limit=30
 export async function GET(request: NextRequest) {
   const guard = await requireAdultProviderAccess(request, "redgifs");
   if (!guard.ok) return guard.response;
@@ -41,6 +41,7 @@ export async function GET(request: NextRequest) {
       hasMore: (res.page || page) < (res.pages || 1),
       suggestions: res.suggestions || [],
       niches: res.niches || [],
+      creators: res.creators || [],
       creator: res.creator || null,
       authMode: res.authMode || (userToken ? "account" : "guest"),
     });

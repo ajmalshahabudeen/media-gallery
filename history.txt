@@ -1443,3 +1443,33 @@ Changes:
    - `$env:NEXT_PRIVATE_LOCAL_WORKERS="1"; bun run build`: `next build` compiled 41/41 routes with 0 errors.
    - `bun run --cwd mobile lint`: 0 TypeScript errors in all modified/created files (17 pre-existing RN 0.88 / TS 6.0 type errors remain in 8 untouched Expo-58 upgrade files).
 Status: Completed.
+
+
+[2026-12-06] Request 149:
+User reported bugs in RedGifs Search (`RedgifsSearchModal`) and Niche Reel preview:
+1. Creator and Niches tabs did not work, and the search bar did not work across all three tabs (showing no search results).
+2. Clicking any niche list item showed `400 Bad Request` in Reel preview.
+Root Causes Diagnosed (via live container API + RedGifs v2 bundle inspection):
+- `scripts/redgifs_service.py` `mode=suggest` read `s["text"]` on `api.fetch_tag_suggestions(q)` output, which returns `TypedDict` dicts keyed by `"name"` and `"count"`, raising `KeyError: 'text'` (HTTP 502) on every non-empty Tags search bar query.
+- `scripts/redgifs_service.py` `mode=gifs` called `api.search(q)` (rigid `tags.json` lookup) and fell back to `&search_text={q}` (ignored by RedGifs v2, which uses `&query={q}`).
+- `RedgifsSearchModal.tsx` had no fetch/UI handler for `mode === "creator"` and ignored `mode === "niche"` whenever `query.trim()` was non-empty; meanwhile `scripts/redgifs_service.py` `mode=creator` sent `order=trending` to `/v2/users/{username}/search` (which returns `0` GIFs/users unless `order=latest` / `recent` / `top`).
+- `scripts/redgifs_service.py` `mode=niche` sent `NicheGifOrder.TRENDING` (`order=trending`) to `/v2/niches/{id}/gifs`, which RedGifs v2 rejects with `400 Bad Request (BadOrder)` (RedGifs's web app maps `trending -> hot` and attaches `X-Session-Id`).
+- `lib/redgifs-client.ts` cached empty search responses in Redis for 180s.
+Changes:
+1. Backend (`scripts/redgifs_service.py`, `lib/redgifs-client.ts`, `app/api/redgifs/search/route.ts`):
+   - Updated `mode=suggest` to query `/v2/search/suggest?query={q}` cleanly (`name`/`text` + `count`/`gifs`).
+   - Updated `mode=gifs` to query `/v2/gifs/search?type=g&order={order}&count={max(count,20)}&page={page}&query={q}` (with `api.search` fallback).
+   - Added `mode=creators` (`/v2/creators/search` trending + `best_match` live query) and fixed `mode=creator` (`resolve_creator_order` mapping `trending -> latest`, stripping `@`, and falling back to `/v2/creators/search` lookup for partial/display names).
+   - Added `mode=niches` (`/v2/niches/search` by `subscribers` when empty or `best_match` when searching) and fixed `mode=niche` (`resolve_niche_gif_order` mapping `trending -> hot`, adding `X-Session-Id`, retrying alternate valid orders/slugs on `400`/`404`, and falling back to `/v2/niches/search/previews` + `/v2/gifs/search` on `429` rate limits).
+   - Updated `lib/redgifs-client.ts` (`creators` typing + non-empty search cache guard) and `app/api/redgifs/search/route.ts` (`creators` field).
+2. Mobile (`mobile/src/components/RedgifsSearchModal.tsx`, `mobile/src/components/preview/ReelsFeed.tsx`, `mobile/src/lib/reel-overlay.test.ts`):
+   - Enabled live search-as-you-type across all 3 tabs: Tags (`suggest` + `Matching Videos` previews + direct query action), Creator (`mode=creators` trending & matching creators with avatars/verified badges + `@handle` jump), and Niches (`mode=niches` popular & matching niches with thumbnails).
+   - Updated `ReelsFeed.tsx` to handle `selectedGifId` start-index jumps and display `@creator` / `/niche` search labels.
+3. Updated `docs.md` across `scripts/`, `lib/`, `app/api/`, `mobile/src/components/`, and `mobile/src/components/preview/`.
+4. Verification & Container Rebuild:
+   - `bun test`: 65 pass, 0 fail across 14 files (230 expect() calls).
+   - `bun run lint`: `eslint . --no-warn-ignored` passed with 0 errors.
+   - `bun run build` (`NEXT_PRIVATE_LOCAL_WORKERS=1`): 41/41 routes built with 0 errors.
+   - `bun run --cwd mobile lint`: 0 TypeScript errors in all modified/created files (17 pre-existing RN 0.88 / TS 6.0 errors remain in 8 untouched files).
+   - Rebuilt `media-gallery-web:latest` via `kiri.exe build` and restarted `media_gallery_app` (`healthy`); flushed stale `redgifs:search:*` keys in `media_gallery_redis` and verified `200 OK` across `/api/health`, `:38480/health`, `suggest`, `gifs`, `creators`, `creator`, `niches`, and `niche`.
+Status: Completed.

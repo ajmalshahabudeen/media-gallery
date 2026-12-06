@@ -17,8 +17,10 @@ import json
 import os
 import sys
 import time
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -64,6 +66,45 @@ def is_allowed_redgifs_url(raw_url: str) -> bool:
 
 
 def serialize_gif(gif: Any) -> Dict[str, Any]:
+    if isinstance(gif, dict):
+        urls = gif.get("urls") or {}
+        hd = urls.get("hd") or urls.get("sd")
+        sd = urls.get("sd") or urls.get("hd")
+        poster = urls.get("poster") or urls.get("thumbnail")
+        thumbnail = urls.get("thumbnail") or urls.get("poster")
+        vthumbnail = urls.get("vthumbnail")
+        gif_id = str(gif.get("id") or "")
+        web_url = urls.get("web_url") or f"https://redgifs.com/watch/{gif_id}"
+        create_date = gif.get("createDate")
+        created_iso = None
+        if isinstance(create_date, (int, float)) and create_date > 0:
+            created_iso = datetime.fromtimestamp(create_date, tz=timezone.utc).isoformat()
+        elif isinstance(create_date, str):
+            created_iso = create_date
+
+        return {
+            "id": gif_id,
+            "username": str(gif.get("userName") or gif.get("username") or ""),
+            "verified": bool(gif.get("verified", False)),
+            "likes": int(gif.get("likes") or 0),
+            "views": int(gif.get("views") or 0) if gif.get("views") is not None else 0,
+            "duration": float(gif.get("duration") or 0),
+            "hasAudio": bool(gif.get("hasAudio", False)),
+            "width": int(gif.get("width") or 0),
+            "height": int(gif.get("height") or 0),
+            "tags": list(gif.get("tags") or []),
+            "avgColor": gif.get("avgColor"),
+            "createdAt": created_iso,
+            "urls": {
+                "hd": hd,
+                "sd": sd,
+                "poster": poster,
+                "thumbnail": thumbnail,
+                "vthumbnail": vthumbnail,
+                "webUrl": web_url,
+            },
+        }
+
     urls = getattr(gif, "urls", None)
     hd = getattr(urls, "hd", None) if urls else None
     sd = getattr(urls, "sd", None) if urls else None
@@ -99,6 +140,57 @@ def serialize_gif(gif: Any) -> Dict[str, Any]:
     }
 
 
+def serialize_creator(user: Any) -> Dict[str, Any]:
+    if isinstance(user, dict):
+        username = str(user.get("username") or user.get("userName") or "")
+        return {
+            "username": username,
+            "name": user.get("name") or username,
+            "verified": bool(user.get("verified", False)),
+            "followers": int(user.get("followers") or 0),
+            "gifs": int(user.get("publishedGifs") or user.get("gifs") or 0),
+            "thumbnail": user.get("profileImageUrl") or user.get("thumbnail") or user.get("poster"),
+        }
+    return {
+        "username": str(getattr(user, "username", "") or ""),
+        "name": getattr(user, "name", None) or getattr(user, "username", ""),
+        "verified": bool(getattr(user, "verified", False)),
+        "followers": int(getattr(user, "followers", 0) or 0),
+        "gifs": int(getattr(user, "published_gifs", 0) or getattr(user, "gifs", 0) or 0),
+        "thumbnail": getattr(user, "profile_image_url", None) or getattr(user, "thumbnail", None),
+    }
+
+
+def serialize_niche(niche: Any) -> Dict[str, Any]:
+    if isinstance(niche, dict):
+        return {
+            "id": str(niche.get("id") or ""),
+            "name": str(niche.get("name") or niche.get("id") or ""),
+            "gifs": int(niche.get("gifs") or 0),
+            "subscribers": int(niche.get("subscribers") or 0),
+            "thumbnail": niche.get("thumbnail"),
+        }
+    return {
+        "id": str(getattr(niche, "id", "") or ""),
+        "name": str(getattr(niche, "name", "") or ""),
+        "gifs": int(getattr(niche, "gifs", 0) or 0),
+        "subscribers": int(getattr(niche, "subscribers", 0) or 0),
+        "thumbnail": getattr(niche, "thumbnail", None),
+    }
+
+
+def filter_video_gif_dicts(raw_gifs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for raw_gif in raw_gifs:
+        if not isinstance(raw_gif, dict):
+            continue
+        urls = raw_gif.get("urls") or {}
+        if not (urls.get("hd") or urls.get("sd")):
+            continue
+        items.append(serialize_gif(raw_gif))
+    return items
+
+
 def resolve_order(order_str: Optional[str]) -> Any:
     mapping = {
         "trending": Order.TRENDING,
@@ -111,6 +203,28 @@ def resolve_order(order_str: Optional[str]) -> Any:
         "best": Order.TRENDING,
     }
     return mapping.get((order_str or "trending").lower(), Order.TRENDING)
+
+
+def resolve_creator_order(order_str: Optional[str]) -> str:
+    # /v2/users/{username}/search returns 0 items for order=trending; use latest/top instead.
+    norm = (order_str or "latest").lower()
+    if norm in ("top", "top7", "top28", "best", "score"):
+        return "top"
+    return "latest"
+
+
+def resolve_niche_gif_order(order_str: Optional[str]) -> str:
+    # RedGifs /v2/niches/{id}/gifs rejects order=trending with 400 BadOrder; web frontend maps trending -> hot.
+    norm = (order_str or "hot").lower()
+    if norm in ("top", "top7", "top28"):
+        return "top"
+    if norm == "best":
+        return "best"
+    if norm in ("latest", "recent", "new"):
+        return "latest"
+    if norm == "oldest":
+        return "oldest"
+    return "hot"
 
 
 class RedgifsServiceRuntime:
@@ -308,71 +422,288 @@ class RedgifsServiceRuntime:
                         ],
                         "items": [],
                     }
-                suggestions = await api.fetch_tag_suggestions(q)
+                raw_sug = await api.http.request(
+                    Route("GET", "/v2/search/suggest?query={query}", query=q)
+                )
+                sug_list = raw_sug if isinstance(raw_sug, list) else []
+                suggestions: List[Dict[str, Any]] = []
+                for s in sug_list:
+                    if not isinstance(s, dict):
+                        continue
+                    s_name = str(s.get("name") or s.get("text") or "").strip()
+                    if not s_name:
+                        continue
+                    s_count = int(s.get("count") or s.get("gifs") or 0)
+                    suggestions.append({"name": s_name, "count": s_count})
                 return {
-                    "suggestions": [
-                        {
-                            "name": s["text"] if isinstance(s, dict) else s.name,
-                            "count": int((s.get("gifs") if isinstance(s, dict) else s.count) or 0),
-                        }
-                        for s in suggestions[:25]
-                    ],
+                    "suggestions": suggestions[:25],
                     "items": [],
                 }
 
-            if search_mode == "creator":
-                if not q:
-                    return {"items": [], "page": 1, "pages": 1, "total": 0}
-                try:
-                    creator_res = await api.search_creator(
-                        q,
-                        page=safe_page,
-                        count=safe_count,
-                        order=order_enum,
-                        type=MediaType.GIF,
+            if search_mode == "creators":
+                clean_q = q.lstrip("@").strip()
+                upstream_count = max(safe_count, 20)
+                if not clean_q:
+                    raw = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/creators/search?order=trending&page={page}&count={count}",
+                            page=safe_page,
+                            count=upstream_count,
+                        )
                     )
+                else:
+                    raw = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/creators/search?order=best_match&page={page}&count={count}&query={query}",
+                            page=safe_page,
+                            count=upstream_count,
+                            query=clean_q,
+                        )
+                    )
+                creators = [
+                    serialize_creator(u)
+                    for u in (raw.get("items") or [])
+                    if isinstance(u, dict) and (u.get("username") or u.get("userName"))
+                ][:safe_count]
+                return {
+                    "creators": creators,
+                    "items": [],
+                    "page": int(raw.get("page") or safe_page),
+                    "pages": int(raw.get("pages") or 1),
+                    "total": int(raw.get("total") or len(creators)),
+                }
+
+            if search_mode == "creator":
+                clean_q = q.lstrip("@").strip()
+                if not clean_q:
+                    return {"items": [], "page": 1, "pages": 1, "total": 0}
+
+                creator_order = resolve_creator_order(order)
+                upstream_count = max(safe_count, 20)
+
+                async def _fetch_user_gifs(uname: str) -> Dict[str, Any]:
+                    raw_user = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/users/{username}/search?page={page}&count={count}&order={order}&type=g",
+                            username=uname,
+                            page=safe_page,
+                            count=upstream_count,
+                            order=creator_order,
+                        )
+                    )
+                    items = filter_video_gif_dicts(raw_user.get("gifs") or [])[:safe_count]
+                    users = raw_user.get("users") or []
+                    creator_info = serialize_creator(users[0]) if users else {"username": uname}
                     return {
-                        "items": [serialize_gif(g) for g in creator_res.gifs],
-                        "page": creator_res.page,
-                        "pages": creator_res.pages,
-                        "total": creator_res.total,
-                        "creator": {
-                            "username": creator_res.creator.username,
-                            "name": creator_res.creator.name,
-                            "verified": creator_res.creator.verified,
-                            "followers": creator_res.creator.followers,
-                            "thumbnail": creator_res.creator.thumbnail,
-                        },
+                        "items": items,
+                        "page": int(raw_user.get("page") or safe_page),
+                        "pages": int(raw_user.get("pages") or 1),
+                        "total": int(raw_user.get("total") or len(items)),
+                        "creator": creator_info,
                     }
-                except RedGifsError:
-                    return {"items": [], "page": safe_page, "pages": 0, "total": 0}
+
+                try:
+                    result = await _fetch_user_gifs(clean_q)
+                    if result["items"]:
+                        return result
+                except (RedgifsHTTPException, RedGifsError):
+                    result = {"items": [], "page": safe_page, "pages": 0, "total": 0}
+
+                # Fallback: resolve partial or display name via /v2/creators/search
+                try:
+                    lookup = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/creators/search?order=best_match&page=1&count=5&query={query}",
+                            query=clean_q,
+                        )
+                    )
+                    candidates = lookup.get("items") or []
+                    if candidates and isinstance(candidates[0], dict):
+                        matched_username = str(
+                            candidates[0].get("username") or candidates[0].get("userName") or ""
+                        ).strip()
+                        if matched_username and matched_username.lower() != clean_q.lower():
+                            return await _fetch_user_gifs(matched_username)
+                except (RedgifsHTTPException, RedGifsError):
+                    pass
+                return result
+
+            if search_mode == "niches":
+                upstream_count = max(safe_count, 20)
+                if not q:
+                    raw = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/niches/search?order=subscribers&page={page}&count={count}",
+                            page=safe_page,
+                            count=upstream_count,
+                        )
+                    )
+                else:
+                    raw = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/niches/search?order=best_match&page={page}&count={count}&query={query}",
+                            page=safe_page,
+                            count=upstream_count,
+                            query=q,
+                        )
+                    )
+                niches = [serialize_niche(n) for n in (raw.get("niches") or [])][:safe_count]
+                return {
+                    "niches": niches,
+                    "items": [],
+                    "page": int(raw.get("page") or safe_page),
+                    "pages": int(raw.get("pages") or 1),
+                    "total": int(raw.get("total") or len(niches)),
+                }
 
             if search_mode == "niche":
                 if not q:
-                    niches_res = await api.search_niches("a", order=NicheOrder.SUBSCRIBERS, count=20, page=1)
-                    raw_niches = niches_res["niches"] if isinstance(niches_res, dict) else niches_res.niches
+                    raw = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/niches/search?order=subscribers&page=1&count=25",
+                        )
+                    )
                     return {
-                        "niches": [
-                            {
-                                "id": n["id"] if isinstance(n, dict) else n.id,
-                                "name": n["name"] if isinstance(n, dict) else n.name,
-                                "gifs": int((n.get("gifs") if isinstance(n, dict) else n.gifs) or 0),
-                                "subscribers": int((n.get("subscribers") if isinstance(n, dict) else n.subscribers) or 0),
-                                "thumbnail": n.get("thumbnail") if isinstance(n, dict) else n.thumbnail,
-                            }
-                            for n in raw_niches
-                        ],
+                        "niches": [serialize_niche(n) for n in (raw.get("niches") or [])][:25],
                         "items": [],
                     }
-                niche_res = await api.get_niche(
-                    q, order=NicheGifOrder.TRENDING, count=safe_count, page=safe_page
-                )
-                return {
-                    "items": [serialize_gif(g) for g in niche_res.gifs],
-                    "page": niche_res.page,
-                    "pages": niche_res.pages,
-                    "total": niche_res.total,
-                }
+
+                niche_id = q
+                niche_name = q
+                # Resolve free-text search terms (spaces/etc.) to a real niche ID
+                if " " in q or any(ch.isupper() for ch in q):
+                    try:
+                        matched = await api.http.request(
+                            Route(
+                                "GET",
+                                "/v2/niches/search?order=best_match&page=1&count=1&query={query}",
+                                query=q,
+                            )
+                        )
+                        found_niches = matched.get("niches") or []
+                        if found_niches and isinstance(found_niches[0], dict):
+                            niche_id = str(found_niches[0].get("id") or niche_id)
+                            niche_name = str(found_niches[0].get("name") or niche_name)
+                    except (RedgifsHTTPException, RedGifsError):
+                        pass
+
+                niche_order = resolve_niche_gif_order(order)
+                upstream_count = max(safe_count, 20)
+                api.http.headers["X-Session-Id"] = str(uuid.uuid4())
+
+                async def _fetch_niche_gifs(nid: str, ord_val: str) -> Dict[str, Any]:
+                    raw_niche = await api.http.request(
+                        Route(
+                            "GET",
+                            "/v2/niches/{niche_id}/gifs?order={order}&count={count}&page={page}",
+                            niche_id=nid,
+                            order=ord_val,
+                            count=upstream_count,
+                            page=safe_page,
+                        )
+                    )
+                    items = filter_video_gif_dicts(raw_niche.get("gifs") or [])[:safe_count]
+                    return {
+                        "items": items,
+                        "page": int(raw_niche.get("page") or safe_page),
+                        "pages": int(raw_niche.get("pages") or 1),
+                        "total": int(raw_niche.get("total") or len(items)),
+                    }
+
+                try:
+                    return await _fetch_niche_gifs(niche_id, niche_order)
+                except RedgifsHTTPException as exc:
+                    status = getattr(getattr(exc, "response", None), "status", None)
+                    if status == 400:
+                        # Retry alternate orders or resolve slug if query wasn't an exact niche id
+                        for alt_order in ("hot", "latest", "top"):
+                            if alt_order == niche_order:
+                                continue
+                            try:
+                                return await _fetch_niche_gifs(niche_id, alt_order)
+                            except RedgifsHTTPException:
+                                pass
+                    if status in (400, 404):
+                        try:
+                            matched = await api.http.request(
+                                Route(
+                                    "GET",
+                                    "/v2/niches/search?order=best_match&page=1&count=1&query={query}",
+                                    query=q,
+                                )
+                            )
+                            found_niches = matched.get("niches") or []
+                            if found_niches and isinstance(found_niches[0], dict):
+                                alt_id = str(found_niches[0].get("id") or "")
+                                niche_name = str(found_niches[0].get("name") or niche_name)
+                                if alt_id and alt_id != niche_id:
+                                    return await _fetch_niche_gifs(alt_id, "hot")
+                        except (RedgifsHTTPException, RedGifsError):
+                            pass
+                    if status == 429:
+                        # Fallback when /v2/niches/*/gifs hits RedGifs per-endpoint rate limit
+                        niche_tags: List[str] = []
+                        try:
+                            meta = await api.http.request(
+                                Route("GET", "/v2/niches/{niche_id}", niche_id=niche_id)
+                            )
+                            meta_niche = meta.get("niche") if isinstance(meta, dict) else None
+                            if isinstance(meta_niche, dict):
+                                niche_name = str(meta_niche.get("name") or niche_name)
+                        except (RedgifsHTTPException, RedGifsError):
+                            pass
+                        try:
+                            prev = await api.http.request(
+                                Route(
+                                    "GET",
+                                    "/v2/niches/search/previews?order=best_match&page=1&count=15&query={query}",
+                                    query=niche_name,
+                                )
+                            )
+                            preview_gifs: List[Dict[str, Any]] = []
+                            for p_entry in prev.get("previews") or []:
+                                if isinstance(p_entry, dict) and isinstance(p_entry.get("gif"), dict):
+                                    preview_gifs.append(p_entry["gif"])
+                                    if isinstance(p_entry.get("niche"), dict) and not niche_tags:
+                                        niche_tags = list(p_entry["niche"].get("tags") or [])
+                            fallback_query = (
+                                niche_tags[0]
+                                if niche_tags
+                                else niche_name.replace("-", " ")
+                            )
+                            search_raw = await api.http.request(
+                                Route(
+                                    "GET",
+                                    "/v2/gifs/search?type=g&order=trending&count={count}&page={page}&query={query}",
+                                    count=upstream_count,
+                                    page=safe_page,
+                                    query=fallback_query,
+                                )
+                            )
+                            combined = preview_gifs + list(search_raw.get("gifs") or [])
+                            deduped: List[Dict[str, Any]] = []
+                            seen_ids = set()
+                            for g_item in filter_video_gif_dicts(combined):
+                                if g_item["id"] not in seen_ids:
+                                    seen_ids.add(g_item["id"])
+                                    deduped.append(g_item)
+                            if deduped:
+                                return {
+                                    "items": deduped[:safe_count],
+                                    "page": safe_page,
+                                    "pages": int(search_raw.get("pages") or 1),
+                                    "total": int(search_raw.get("total") or len(deduped)),
+                                }
+                        except (RedgifsHTTPException, RedGifsError):
+                            pass
+                    raise
 
             # Default "gifs" tag / keyword search
             if not q:
@@ -380,32 +711,37 @@ class RedgifsServiceRuntime:
                     mode=order, page=safe_page, count=safe_count, user_token=user_token
                 )
 
-            try:
-                res = await api.search(q, order=order_enum, count=safe_count, page=safe_page)
-                return {
-                    "items": [serialize_gif(g) for g in res.gifs],
-                    "page": res.page,
-                    "pages": res.pages,
-                    "total": res.total,
-                }
-            except InvalidTag:
-                raw = await api.http.request(
-                    Route(
-                        "GET",
-                        "/v2/gifs/search?type=g&order={order}&count={count}&page={page}&search_text={q}",
-                        order=order_enum.value,
-                        count=safe_count,
-                        page=safe_page,
-                        q=q,
-                    )
+            upstream_count = max(safe_count, 20)
+            raw = await api.http.request(
+                Route(
+                    "GET",
+                    "/v2/gifs/search?type=g&order={order}&count={count}&page={page}&query={query}",
+                    order=order_enum.value,
+                    count=upstream_count,
+                    page=safe_page,
+                    query=q,
                 )
-                parsed = parse_search(q, raw, MediaType.GIF)
-                return {
-                    "items": [serialize_gif(g) for g in parsed.gifs],
-                    "page": parsed.page,
-                    "pages": parsed.pages,
-                    "total": parsed.total,
-                }
+            )
+            items = filter_video_gif_dicts(raw.get("gifs") or [])[:safe_count]
+            if not items and safe_page == 1:
+                # Fallback to exact tag lookup if free-text query returned empty
+                try:
+                    res = await api.search(q, order=order_enum, count=upstream_count, page=safe_page)
+                    items = [serialize_gif(g) for g in res.gifs][:safe_count]
+                    return {
+                        "items": items,
+                        "page": res.page,
+                        "pages": res.pages,
+                        "total": res.total,
+                    }
+                except (InvalidTag, RedGifsError, RedgifsHTTPException):
+                    pass
+            return {
+                "items": items,
+                "page": int(raw.get("page") or safe_page),
+                "pages": int(raw.get("pages") or 1),
+                "total": int(raw.get("total") or len(items)),
+            }
 
         payload, auth_mode = await self.run_with_auth(user_token, _op, user_agent=user_agent)
         payload["authMode"] = auth_mode

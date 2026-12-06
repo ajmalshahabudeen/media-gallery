@@ -111,6 +111,7 @@ export function ReelsFeed({
   const redgifsModeRef = useRef<RedgifsFeedMode>(redgifsMode);
   const redgifsPageRef = useRef(1);
   const redgifsSearchRef = useRef({ query: redgifsSearchQuery, mode: redgifsSearchMode });
+  const preferredGifIdRef = useRef<string | null>(null);
 
   const showChrome = useCallback(() => {
     if (hideTimer.current) {
@@ -336,9 +337,20 @@ export function ReelsFeed({
         setRedgifsPage(page);
         redgifsPageRef.current = page;
         if (!append) {
-          setActiveIndex(0);
+          const targetGifId = preferredGifIdRef.current;
+          preferredGifIdRef.current = null;
+          let targetIdx = 0;
+          if (targetGifId) {
+            const matchIdx = mapped.findIndex((item) => item.id === targetGifId);
+            if (matchIdx >= 0) targetIdx = matchIdx;
+          }
+          setActiveIndex(targetIdx);
           requestAnimationFrame(() => {
-            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+            if (targetIdx > 0) {
+              listRef.current?.scrollToIndex({ index: targetIdx, animated: false });
+            } else {
+              listRef.current?.scrollToOffset({ offset: 0, animated: false });
+            }
           });
         }
       } catch (err) {
@@ -786,7 +798,13 @@ export function ReelsFeed({
                 >
                   <Search size={14} color="#f43f5e" />
                   <Text style={styles.shuffleText} numberOfLines={1}>
-                    {redgifsSearchQuery ? redgifsSearchQuery : "Search"}
+                    {redgifsSearchQuery
+                      ? redgifsSearchMode === "creator"
+                        ? `@${redgifsSearchQuery}`
+                        : redgifsSearchMode === "niche"
+                        ? `/${redgifsSearchQuery}`
+                        : redgifsSearchQuery
+                      : "Search"}
                   </Text>
                 </TouchableOpacity>
                 {redgifsSearchQuery ? (
@@ -974,7 +992,8 @@ export function ReelsFeed({
         visible={redgifsSearchOpen}
         initialQuery={redgifsSearchQuery}
         initialMode={redgifsSearchMode}
-        onApply={(q, m) => {
+        onApply={(q, m, opts) => {
+          preferredGifIdRef.current = opts?.selectedGifId || null;
           setRedgifsSearchQuery(q);
           setRedgifsSearchMode(m);
           showChrome();

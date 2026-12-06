@@ -56,3 +56,18 @@ test("ReelsFeed keeps top chrome visible on empty/Liked state and provides Go Ba
   expect(feedSource).toContain("styles.backBtn");
   expect(feedSource).toContain("Go Back");
 });
+
+test("RedgifsSearchModal supports live search across Tags, Creator, and Niches tabs", async () => {
+  const modalSource = await Bun.file(
+    new URL("../components/RedgifsSearchModal.tsx", import.meta.url)
+  ).text();
+
+  expect(modalSource).toContain("mode=niches");
+  expect(modalSource).toContain("mode=creators");
+  expect(modalSource).toContain("mode=suggest");
+  expect(modalSource).toContain("mode=gifs");
+  expect(modalSource).toContain("Matching Videos");
+  expect(modalSource).toContain("Matching Creators");
+  expect(modalSource).toContain("Matching Niches");
+  expect(modalSource).toContain("selectedGifId");
+});
