@@ -126,7 +126,10 @@
         {
           "faceIDPermission": "Allow Server Gallery to unlock with Face ID."
         }
-      ]
+      ],
+      "expo-font",
+      "expo-video",
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true
