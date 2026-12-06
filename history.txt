@@ -1418,3 +1418,28 @@ Changes:
    - Built `media-gallery-web:latest` cleanly via `kiri.exe build -t media-gallery-web:latest .` and started `media_gallery_redis` + `media_gallery_app` (`Up`, `healthy`).
    - Verified inside `media_gallery_app`: `python3 /app/scripts/scanner.py "F:\1"` discovered 2,323 files across 15 folders via `host.docker.internal:38481`; `scanner.py "Z:\disconnected"` returned `unmounted: true, offline: true`; `preview_generator.py --single` generated thumbnail + hover preview over HTTP Range; `http://127.0.0.1:38479/api/health` returned `200 {"ok":true}`.
 Status: Completed.
+
+
+[2026-12-06] Request 148:
+User requested three improvements for the mobile RedGifs experience:
+1. Keep adult toggle preference in `mobile/src/app/(tabs)/settings.tsx` persisted on the app side across app close/reopen.
+2. Store the RedGifs session persistently on the app side to avoid logging in every time.
+3. Fix the RedGifs Reel preview `Liked` tab bug where having no liked RedGifs showed only an error/empty message + Retry button with no way to go back without force-closing the app.
+Changes:
+1. App-side Adult Toggle & Policy Cache Persistence (`mobile/src/lib/adult-settings.ts`, `mobile/src/lib/adult-settings.test.ts`, `mobile/src/store/useMobileStore.ts`, `mobile/src/app/(tabs)/settings.tsx`):
+   - Created `adult-settings.ts` managing `AsyncStorage` persistence for `ADULT_SETTINGS_KEY` (`adultContentEnabled`, `enabledAdultProviders`) and `ADULT_POLICY_KEY` (cached `AdultPolicyStatus`).
+   - Updated `initApp()` and `login()` to hydrate saved adult preferences and cached policy immediately on launch/sign-in; updated `fetchAdultPolicy()` to cache valid policy responses and preserve existing preferences on transient offline failures while clearing cached policy only on `401`/`403`; updated `logout()` to preserve app-side toggle preferences (while clearing in-memory/cached server policy for safety).
+   - Updated `settings.tsx` `useFocusEffect` to refresh both `fetchAdultPolicy()` and `refreshRedgifsSession()`.
+2. Persistent App-side RedGifs Session (`mobile/src/lib/redgifs-auth.ts`, `mobile/src/lib/redgifs-auth.test.ts`, `mobile/src/lib/api.ts`, `mobile/src/store/useMobileStore.ts`):
+   - Updated `redgifs-auth.ts` to store `REDGIFS_SESSION_KEY` primarily in `AsyncStorage` (avoiding Android `SecureStore` 2048-byte limit / silent write failures on large RedGifs JWT + `User-Agent` payloads), while migrating legacy `SecureStore`-only sessions and mirroring best-effort to `SecureStore` (deleting stale `SecureStore` entries if mirror writes fail).
+   - Updated `logout()` so signing out no longer wipes the saved RedGifs session (only explicit `Disconnect` clears it), and updated `apiFetch` in `mobile/src/lib/api.ts` to ensure `loadRedgifsSession()` has hydrated before attaching `X-Redgifs-Token` and `X-Redgifs-User-Agent`.
+3. RedGifs `Liked` Tab Empty/Error Back-Navigation Fix (`mobile/src/components/preview/ReelsFeed.tsx`, `mobile/src/components/AppLockGate.tsx`, `mobile/src/lib/reel-overlay.test.ts`):
+   - Added `showChrome()` clearing `hideTimer.current` and resetting `lastOffsetY.current` whenever switching tabs/filters/search, refreshing, focusing, loading, or when `videos.length === 0 || !!error` (preventing the auto-hide timer from permanently hiding `Trending | Top | Liked` when the `FlatList` unmounts).
+   - Added a `Go Back` / `Back to Reels` button (`handleGoBack`) alongside `Retry` in the empty/error state, wired Android hardware `BackHandler` to return from `Liked`/`Top`/search to `Trending` (or back to local Reels), compacted the 3-tab RedGifs header bar to avoid narrow-screen overflow, and resolved RN 0.88 TypeScript errors in `ReelsFeed.tsx` and `AppLockGate.tsx`.
+4. Updated `docs.md` across `mobile/src/lib/`, `mobile/src/store/`, `mobile/src/components/`, `mobile/src/components/preview/`, and `mobile/src/app/`.
+5. Verification:
+   - `bun test`: 64 pass, 0 fail across 14 files (222 expect() calls).
+   - `bun run lint`: `eslint . --no-warn-ignored` passed with 0 errors.
+   - `$env:NEXT_PRIVATE_LOCAL_WORKERS="1"; bun run build`: `next build` compiled 41/41 routes with 0 errors.
+   - `bun run --cwd mobile lint`: 0 TypeScript errors in all modified/created files (17 pre-existing RN 0.88 / TS 6.0 type errors remain in 8 untouched Expo-58 upgrade files).
+Status: Completed.

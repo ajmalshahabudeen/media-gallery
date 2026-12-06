@@ -59,6 +59,7 @@ export default function SettingsScreen() {
     fetchAdultPolicy,
     setAdultContentEnabled,
     setAdultProviderEnabled,
+    refreshRedgifsSession,
     connectRedgifsGuest,
     disconnectRedgifs,
   } = useMobileStore();
@@ -74,7 +75,8 @@ export default function SettingsScreen() {
   useFocusEffect(
     React.useCallback(() => {
       void fetchAdultPolicy();
-    }, [fetchAdultPolicy])
+      void refreshRedgifsSession();
+    }, [fetchAdultPolicy, refreshRedgifsSession])
   );
 
   const handleAddFolder = async () => {

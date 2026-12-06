@@ -4,7 +4,7 @@ Shared React Native components for the Expo mobile app.
 
 ## Files
 
-- `AppLockGate.tsx` — Device biometric/screen-lock overlay triggered on open and background return, plus strict adult reset (`resetActiveReelSource`) on backgrounding and policy refresh on resume.
+- `AppLockGate.tsx` — Device biometric/screen-lock overlay triggered on open and background return (typed for RN 0.88 `AppStateStatus`), plus strict adult reset (`resetActiveReelSource`) on backgrounding and policy refresh on resume.
 - `RedgifsLoginModal.tsx` — In-app `react-native-webview` modal for RedGifs sign-in token capture (filtering out `client/...` `/v2/auth/temporary` guest JWTs via `redgifs-jwt.ts`, offering explicit existing-account confirmation / switch-account reset, and supporting `scrazzz/redgifs` temporary guest token fallback). Created for Mobile Settings RedGifs login.
 - `RedgifsSearchModal.tsx` — Search modal for RedGifs Tags, Creators (`@username`), and Niches with live tag suggestions. Created for RedGifs Reels discovery.
 - `ReelSourcePopover.tsx` — Scalable anchored popover menu shown on long-pressing the Reels tab icon to switch between `Reels`, `RedGifs`, and future registered providers. Created for scalable source switching.

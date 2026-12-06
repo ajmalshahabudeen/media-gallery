@@ -23,6 +23,13 @@ import {
   type ReelProviderId,
 } from "../lib/reel-providers";
 import {
+  ADULT_SETTINGS_KEY,
+  loadAdultSettings,
+  loadCachedAdultPolicy,
+  saveAdultSettings,
+  saveCachedAdultPolicy,
+} from "../lib/adult-settings";
+import {
   clearRedgifsSession,
   EMPTY_REDGIFS_SESSION,
   loadRedgifsSession,
@@ -34,12 +41,7 @@ import {
 export const GALLERY_LAYOUT_KEY = "media_gallery_home_layout";
 export const FOLDER_FILTER_KEY = "media_gallery_folder_filter";
 export const APP_LOCK_KEY = "media_gallery_app_lock";
-export const ADULT_SETTINGS_KEY = "media_gallery_adult_settings_v1";
-
-type AdultSettingsPersist = {
-  adultContentEnabled: boolean;
-  enabledAdultProviders: Record<string, boolean>;
-};
+export { ADULT_SETTINGS_KEY };
 
 function shouldIncludeAdultInSaved(state: {
   adultPolicy: AdultPolicyStatus | null;
@@ -57,17 +59,6 @@ function savedQuerySuffix(state: {
   adultContentEnabled: boolean;
 }) {
   return shouldIncludeAdultInSaved(state) ? "?includeAdult=1" : "";
-}
-async function persistAdultSettings(
-  adultContentEnabled: boolean,
-  enabledAdultProviders: Record<string, boolean>
-) {
-  try {
-    const payload: AdultSettingsPersist = { adultContentEnabled, enabledAdultProviders };
-    await AsyncStorage.setItem(ADULT_SETTINGS_KEY, JSON.stringify(payload));
-  } catch {
-    // ignore persist errors
-  }
 }
 
 export type GalleryLayout = "grid" | "feed";
@@ -349,6 +340,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       const res = await apiFetch("/api/adult/status");
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
+          await saveCachedAdultPolicy(null);
           set({
             adultPolicy: null,
             activeReelSource: "local",
@@ -357,6 +349,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
         return null;
       }
       const policy = (await res.json()) as AdultPolicyStatus;
+      await saveCachedAdultPolicy(policy);
       const state = get();
       const nextSource = resolveSourceAfterPolicyChange(state.activeReelSource, {
         adultPolicy: policy,
@@ -394,7 +387,10 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       favorites: filterVisibleMediaByAdultPolicy(state.favorites, policyInput),
       savedMedia: filterVisibleMediaByAdultPolicy(state.savedMedia, policyInput),
     });
-    await persistAdultSettings(nextEnabled, state.enabledAdultProviders);
+    await saveAdultSettings({
+      adultContentEnabled: nextEnabled,
+      enabledAdultProviders: state.enabledAdultProviders,
+    });
     void get().fetchFavorites();
     void get().fetchSaved();
   },
@@ -416,7 +412,10 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       favorites: filterVisibleMediaByAdultPolicy(state.favorites, policyInput),
       savedMedia: filterVisibleMediaByAdultPolicy(state.savedMedia, policyInput),
     });
-    await persistAdultSettings(state.adultContentEnabled, nextProviders);
+    await saveAdultSettings({
+      adultContentEnabled: state.adultContentEnabled,
+      enabledAdultProviders: nextProviders,
+    });
     void get().fetchFavorites();
     void get().fetchSaved();
   },
@@ -435,7 +434,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
     }
   },
   refreshRedgifsSession: async () => {
-    const loaded = await loadRedgifsSession();
+    const loaded = await loadRedgifsSession({ forceReload: true });
     set({ redgifsSession: loaded });
     return loaded;
   },
@@ -483,14 +482,11 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       let folderFilterEnabled = false;
       let selectedFolders: string[] = [];
       let appLockEnabled = false;
-      let adultContentEnabled = false;
-      let enabledAdultProviders: Record<string, boolean> = { redgifs: false };
       try {
-        const [savedLayout, savedFolderFilter, savedAppLock, savedAdultSettings] = await Promise.all([
+        const [savedLayout, savedFolderFilter, savedAppLock] = await Promise.all([
           AsyncStorage.getItem(GALLERY_LAYOUT_KEY),
           AsyncStorage.getItem(FOLDER_FILTER_KEY),
           AsyncStorage.getItem(APP_LOCK_KEY),
-          AsyncStorage.getItem(ADULT_SETTINGS_KEY),
         ]);
         if (savedLayout === "feed" || savedLayout === "grid") {
           galleryLayout = savedLayout;
@@ -503,20 +499,14 @@ export const useMobileStore = create<MobileState>((set, get) => ({
             : [];
         }
         appLockEnabled = savedAppLock === "1";
-        if (savedAdultSettings) {
-          const parsedAdult = JSON.parse(savedAdultSettings) as Partial<AdultSettingsPersist>;
-          adultContentEnabled = !!parsedAdult?.adultContentEnabled;
-          if (parsedAdult?.enabledAdultProviders && typeof parsedAdult.enabledAdultProviders === "object") {
-            enabledAdultProviders = {
-              redgifs: false,
-              ...parsedAdult.enabledAdultProviders,
-            };
-          }
-        }
       } catch {
         // ignore
       }
-      const redgifsSession = await loadRedgifsSession();
+      const [savedAdultSettings, cachedAdultPolicy, redgifsSession] = await Promise.all([
+        loadAdultSettings(),
+        token ? loadCachedAdultPolicy() : Promise.resolve(null),
+        loadRedgifsSession({ forceReload: true }),
+      ]);
       set({
         serverUrl: url,
         sessionToken: token,
@@ -524,8 +514,9 @@ export const useMobileStore = create<MobileState>((set, get) => ({
         folderFilterEnabled,
         selectedFolders,
         appLockEnabled,
-        adultContentEnabled,
-        enabledAdultProviders,
+        adultPolicy: cachedAdultPolicy,
+        adultContentEnabled: savedAdultSettings.adultContentEnabled,
+        enabledAdultProviders: savedAdultSettings.enabledAdultProviders,
         activeReelSource: "local",
         redgifsSession,
       });
@@ -659,6 +650,15 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       } catch {
         // Non-fatal: session is already live
       }
+      const [savedAdultSettings, restoredRedgifs] = await Promise.all([
+        loadAdultSettings(),
+        loadRedgifsSession({ forceReload: true }),
+      ]);
+      set({
+        adultContentEnabled: savedAdultSettings.adultContentEnabled,
+        enabledAdultProviders: savedAdultSettings.enabledAdultProviders,
+        redgifsSession: restoredRedgifs,
+      });
       await get().fetchAdultPolicy();
       await get().fetchFolders();
       await get().fetchFavorites();
@@ -742,8 +742,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       // ignore
     }
     await setSessionToken(null);
-    await clearRedgifsSession();
-    await persistAdultSettings(false, { redgifs: false });
+    await saveCachedAdultPolicy(null);
     authCheckSeq += 1;
     set({
       user: null,
@@ -757,10 +756,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       savedMedia: [],
       defaultSaveFolderId: null,
       adultPolicy: null,
-      adultContentEnabled: false,
-      enabledAdultProviders: { redgifs: false },
       activeReelSource: "local",
-      redgifsSession: EMPTY_REDGIFS_SESSION,
     });
   },
 

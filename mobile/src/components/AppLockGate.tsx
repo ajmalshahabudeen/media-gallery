@@ -19,7 +19,7 @@ export function AppLockGate({ children }: { children: React.ReactNode }) {
   const authChecked = useMobileStore((s) => s.authChecked);
   const [locked, setLocked] = useState(false);
   const [busy, setBusy] = useState(false);
-  const appState = useRef<AppStateStatus>(AppState.currentState);
+  const appState = useRef<AppStateStatus | string | null | undefined>(AppState.currentState);
   const authenticating = useRef(false);
   const hydrated = useRef(false);
 

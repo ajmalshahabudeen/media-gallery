@@ -1,5 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { getCachedRedgifsToken, getCachedRedgifsUserAgent } from "./redgifs-auth";
+import {
+  getCachedRedgifsSessionLoaded,
+  getCachedRedgifsToken,
+  getCachedRedgifsUserAgent,
+  loadRedgifsSession,
+} from "./redgifs-auth";
 
 export const DEFAULT_SERVER_URL = "http://192.168.1.101:38479";
 export const STORAGE_KEY_SERVER_URL = "media_gallery_server_url";
@@ -117,6 +122,9 @@ export async function apiFetch(
   }
 
   if (url.includes("/api/redgifs") && !headers["X-Redgifs-Token"]) {
+    if (!getCachedRedgifsSessionLoaded()) {
+      await loadRedgifsSession();
+    }
     const redgifsToken = getCachedRedgifsToken();
     if (redgifsToken) {
       headers["X-Redgifs-Token"] = redgifsToken;

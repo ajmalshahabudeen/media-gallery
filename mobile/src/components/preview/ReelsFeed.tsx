@@ -7,9 +7,9 @@ import {
   Dimensions,
   TouchableOpacity,
   ActivityIndicator,
-  ViewToken,
   StatusBar,
   Platform,
+  BackHandler,
 } from "react-native";
 import { useNavigation, useFocusEffect, useRouter, type Href } from "expo-router";
 import { ChevronLeft, Clapperboard, Flame, RefreshCw, Search, X } from "lucide-react-native";
@@ -26,6 +26,13 @@ import { instagramTabBarStyle } from "../tab-bar-style";
 
 type ReelsFilter = "all" | "favorites";
 type RedgifsFeedMode = "trending" | "top7" | "favorites";
+
+interface ReelViewToken {
+  item: ReelItemData;
+  key: string;
+  index: number | null | undefined;
+  isViewable: boolean;
+}
 
 interface ReelsResponse {
   videos: ReelItemData[];
@@ -68,6 +75,7 @@ export function ReelsFeed({
     quickSaveMedia,
     folderFilterEnabled,
     selectedFolders,
+    resetActiveReelSource,
   } = useMobileStore();
 
   const listRef = useRef<FlatList<ReelItemData>>(null);
@@ -93,16 +101,6 @@ export function ReelsFeed({
   const [pageHeight, setPageHeight] = useState(WINDOW.height);
   const [isFocused, setIsFocused] = useState(true);
 
-  useFocusEffect(
-    useCallback(() => {
-      const timer = setTimeout(() => setIsFocused(true), 40);
-      return () => {
-        clearTimeout(timer);
-        setIsFocused(false);
-      };
-    }, [])
-  );
-
   const lastOffsetY = useRef(0);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -113,6 +111,38 @@ export function ReelsFeed({
   const redgifsModeRef = useRef<RedgifsFeedMode>(redgifsMode);
   const redgifsPageRef = useRef(1);
   const redgifsSearchRef = useRef({ query: redgifsSearchQuery, mode: redgifsSearchMode });
+
+  const showChrome = useCallback(() => {
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+    lastOffsetY.current = 0;
+    setChromeVisible(true);
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      const timer = setTimeout(() => setIsFocused(true), 40);
+      showChrome();
+      return () => {
+        clearTimeout(timer);
+        setIsFocused(false);
+      };
+    }, [showChrome])
+  );
+
+  useEffect(() => {
+    return () => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isLoading || videos.length === 0 || !!error) {
+      showChrome();
+    }
+  }, [isLoading, videos.length, error, showChrome]);
 
   useEffect(() => {
     filterRef.current = filter;
@@ -401,7 +431,7 @@ export function ReelsFeed({
   }, [isScoped, isRedgifs, activeIndex, videos.length, hasMore, isLoadingMore, isLoading, loadReels, loadRedgifs]);
 
   const onViewableItemsChanged = useRef(
-    ({ viewableItems }: { viewableItems: ViewToken[] }) => {
+    ({ viewableItems }: { viewableItems: ReelViewToken[] }) => {
       if (!viewableItems?.length) return;
       const top = viewableItems.find((v) => v.isViewable && v.index != null);
       if (top?.index != null) {
@@ -519,10 +549,55 @@ export function ReelsFeed({
   };
 
   const handleFilterChange = (next: ReelsFilter) => {
+    showChrome();
     if (next === filter) return;
     setFilter(next);
-    setChromeVisible(true);
   };
+
+  const canGoBackFromEmpty =
+    (isScoped && !!onCloseScoped) ||
+    isRedgifs ||
+    (!isScoped && !isRedgifs && filter === "favorites");
+
+  const handleGoBack = useCallback(() => {
+    showChrome();
+    if (isScoped && onCloseScoped) {
+      onCloseScoped();
+      return true;
+    }
+    if (isRedgifs) {
+      if (redgifsSearchQuery.trim().length > 0) {
+        setRedgifsSearchQuery("");
+        return true;
+      }
+      if (redgifsMode !== "trending") {
+        setRedgifsMode("trending");
+        return true;
+      }
+      resetActiveReelSource();
+      return true;
+    }
+    if (filter === "favorites") {
+      setFilter("all");
+      return true;
+    }
+    return false;
+  }, [
+    filter,
+    isRedgifs,
+    isScoped,
+    onCloseScoped,
+    redgifsMode,
+    redgifsSearchQuery,
+    resetActiveReelSource,
+    showChrome,
+  ]);
+
+  useEffect(() => {
+    if (!isFocused || previewFile || saveSheetFile || redgifsSearchOpen) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", handleGoBack);
+    return () => sub.remove();
+  }, [handleGoBack, isFocused, previewFile, redgifsSearchOpen, saveSheetFile]);
 
   const renderItem = useCallback(
     ({ item, index }: { item: ReelItemData; index: number }) => (
@@ -565,7 +640,7 @@ export function ReelsFeed({
         if (h > 0 && Math.abs(h - pageHeight) > 2) setPageHeight(h);
       }}
     >
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
+      <StatusBar barStyle="light-content" />
 
       {/* Top filter chrome — auto-hides on scroll */}
       <View
@@ -597,10 +672,11 @@ export function ReelsFeed({
                 onPress={() => {
                   setRedgifsSearchQuery("");
                   setRedgifsMode("trending");
-                  setChromeVisible(true);
+                  showChrome();
                 }}
                 style={[
                   styles.segmentBtn,
+                  styles.segmentBtnCompact,
                   !redgifsSearchQuery && redgifsMode === "trending" && styles.segmentBtnActive,
                 ]}
                 activeOpacity={0.85}
@@ -618,10 +694,11 @@ export function ReelsFeed({
                 onPress={() => {
                   setRedgifsSearchQuery("");
                   setRedgifsMode("top7");
-                  setChromeVisible(true);
+                  showChrome();
                 }}
                 style={[
                   styles.segmentBtn,
+                  styles.segmentBtnCompact,
                   !redgifsSearchQuery && redgifsMode === "top7" && styles.segmentBtnActive,
                 ]}
                 activeOpacity={0.85}
@@ -639,10 +716,11 @@ export function ReelsFeed({
                 onPress={() => {
                   setRedgifsSearchQuery("");
                   setRedgifsMode("favorites");
-                  setChromeVisible(true);
+                  showChrome();
                 }}
                 style={[
                   styles.segmentBtn,
+                  styles.segmentBtnCompact,
                   !redgifsSearchQuery && redgifsMode === "favorites" && styles.segmentBtnActive,
                 ]}
                 activeOpacity={0.85}
@@ -713,7 +791,10 @@ export function ReelsFeed({
                 </TouchableOpacity>
                 {redgifsSearchQuery ? (
                   <TouchableOpacity
-                    onPress={() => setRedgifsSearchQuery("")}
+                    onPress={() => {
+                      setRedgifsSearchQuery("");
+                      showChrome();
+                    }}
                     hitSlop={8}
                   >
                     <X size={12} color="#a3a3a3" />
@@ -725,6 +806,7 @@ export function ReelsFeed({
               <TouchableOpacity
                 style={styles.shuffleBtn}
                 onPress={() => {
+                  showChrome();
                   if (isRedgifs) {
                     void loadRedgifs({
                       mode: redgifsMode,
@@ -785,24 +867,46 @@ export function ReelsFeed({
                 ? "Like videos from All reels or the gallery to see them here."
                 : "Add media folders in Settings and scan your library first.")}
           </Text>
-          <TouchableOpacity
-            style={styles.retryBtn}
-            onPress={() => {
-              if (isRedgifs) {
-                void loadRedgifs({
-                  mode: redgifsMode,
-                  searchQuery: redgifsSearchQuery,
-                  searchMode: redgifsSearchMode,
-                  page: 1,
-                });
-              } else {
-                void loadReels({ filter, reshuffle: true });
-              }
-            }}
-          >
-            <RefreshCw size={16} color="#000000" />
-            <Text style={styles.retryText}>Retry</Text>
-          </TouchableOpacity>
+          <View style={styles.emptyActions}>
+            {canGoBackFromEmpty ? (
+              <TouchableOpacity
+                style={styles.backBtn}
+                onPress={() => {
+                  void handleGoBack();
+                }}
+                activeOpacity={0.85}
+              >
+                <ChevronLeft size={16} color="#fafafa" />
+                <Text style={styles.backBtnText}>
+                  {isRedgifs && !redgifsSearchQuery && redgifsMode === "trending"
+                    ? "Back to Reels"
+                    : "Go Back"}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+            {!isScoped ? (
+              <TouchableOpacity
+                style={styles.retryBtn}
+                onPress={() => {
+                  showChrome();
+                  if (isRedgifs) {
+                    void loadRedgifs({
+                      mode: redgifsMode,
+                      searchQuery: redgifsSearchQuery,
+                      searchMode: redgifsSearchMode,
+                      page: 1,
+                    });
+                  } else {
+                    void loadReels({ filter, reshuffle: true });
+                  }
+                }}
+                activeOpacity={0.85}
+              >
+                <RefreshCw size={16} color="#000000" />
+                <Text style={styles.retryText}>Retry</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
         </View>
       ) : null}
 
@@ -832,7 +936,7 @@ export function ReelsFeed({
               <View style={{ height: 64, justifyContent: "center" }}>
                 <ActivityIndicator color="#fff" />
               </View>
-            ) : null
+            ) : undefined
           }
         />
       ) : null}
@@ -873,7 +977,7 @@ export function ReelsFeed({
         onApply={(q, m) => {
           setRedgifsSearchQuery(q);
           setRedgifsSearchMode(m);
-          setChromeVisible(true);
+          showChrome();
         }}
         onClose={() => setRedgifsSearchOpen(false)}
       />
@@ -914,6 +1018,9 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 999,
   },
+  segmentBtnCompact: {
+    paddingHorizontal: 11,
+  },
   segmentBtnActive: {
     backgroundColor: "#fff",
   },
@@ -928,7 +1035,8 @@ const styles = StyleSheet.create({
   chromeRight: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 6,
+    flexShrink: 1,
   },
   counter: {
     color: "rgba(255,255,255,0.6)",
@@ -1007,8 +1115,31 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     maxWidth: 320,
   },
+  emptyActions: {
+    marginTop: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+    flexWrap: "wrap",
+  },
+  backBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(255,255,255,0.12)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.22)",
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 12,
+  },
+  backBtnText: {
+    color: "#fafafa",
+    fontWeight: "700",
+    fontSize: 13,
+  },
   retryBtn: {
-    marginTop: 10,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,

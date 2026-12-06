@@ -42,3 +42,17 @@ test("ReelItem renders Save bookmark below ArrowUpRight with press and long-pres
   expect(reelSource).toContain("onPressSave");
   expect(reelSource).toContain("onLongPressSave");
 });
+
+test("ReelsFeed keeps top chrome visible on empty/Liked state and provides Go Back + Retry", async () => {
+  const feedSource = await Bun.file(
+    new URL("../components/preview/ReelsFeed.tsx", import.meta.url)
+  ).text();
+
+  expect(feedSource).toContain("showChrome");
+  expect(feedSource).toContain("videos.length === 0 || !!error");
+  expect(feedSource).toContain("handleGoBack");
+  expect(feedSource).toContain("BackHandler.addEventListener");
+  expect(feedSource).toContain("styles.emptyActions");
+  expect(feedSource).toContain("styles.backBtn");
+  expect(feedSource).toContain("Go Back");
+});
