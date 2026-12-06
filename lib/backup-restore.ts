@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "@/lib/prisma";
-import { parsePathDriveInfo, substituteDrivePath, discoverConnectedDrives } from "@/lib/backup-healing";
+import { parsePathDriveInfo, substituteDrivePath, discoverConnectedDrivesAsync } from "@/lib/backup-healing";
 
 export type MergeStrategy = "smart_merge" | "skip_existing" | "overwrite";
 
@@ -119,7 +119,7 @@ export async function executeDatabaseRestore(
   // Step 1: Create Safety Rollback Snapshot
   const snapshotPath = await createPreRestoreSnapshot();
 
-  const connectedDrives = discoverConnectedDrives();
+  const connectedDrives = await discoverConnectedDrivesAsync();
   const driveMap = new Map<string, string>();
   for (const mapping of options.confirmedDriveMappings) {
     driveMap.set(mapping.sourceDriveId.toLowerCase(), mapping.targetDriveId.toLowerCase());

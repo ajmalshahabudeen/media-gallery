@@ -1383,3 +1383,38 @@ Changes:
    - `bun run build` (`next build`): 41/41 routes built, `BUILD_EXIT:0`.
    - `COMPOSE_BAKE=false BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker compose build web` blocked at `FROM oven/bun:1.3.14-alpine` (`auth.docker.io` `x509: certificate signed by unknown authority`), so running container `media_gallery_app` still has the older `scripts/redgifs_service.py` until rebuilt in a working TLS/clock environment.
 Status: Completed code fixes & checks (Docker rebuild and mobile reload/rebuild needed on user machine).
+
+
+[2026-12-05] Request 147:
+User requested fixing `F:\1` media scan & volume mount failures under **Kiri** (`https://docs.runkiri.com/`) caused by automatic external USB HDD disconnects and reconnects.
+Root Causes Diagnosed:
+1. Environment runs **Kiri (`kiri 0.3.0`)** on WSL2 (`Ubuntu` distro) rather than Docker Desktop. Static bind mounts in `docker-compose.yml` (`F:\:/host_drives/f`) map to `/mnt/f` (`9p`/`drvfs`) and Kiri enforces `Propagation: "rprivate"` on all bind mounts (verified via `docker inspect`).
+2. Windows Event Log (`disk` ID 51/154, `UASPStor` ID 129, `nhi` RTD3 ID 9007/9008, `Microsoft-Windows-Ntfs` remounting `HarddiskVolume22..33`) + Windows `Performance` power scheme (`DISKIDLE=60s`, USB selective suspend `Enabled`) caused `F:` to disconnect/reset every few minutes. When `F:` drops, WSL2 `/mnt/f` enters a permanent `No such device (os error 19)` state that blocks Kiri from starting `media_gallery_app` (`ExitCode 128`) and never propagates back into `rprivate` containers even after `F:` reconnects.
+3. `scripts/scanner.py` swallowed `OSError`/`ENODEV` during `os.walk` / `os.scandir`, reporting `Found 0 media files` and wiping the Redis scan cache in `app/api/media/scan/route.ts`, while `scripts/preview_generator.py` discarded queued preview tasks when drives were temporarily offline.
+4. `docker compose build` (`buildx` `moby/buildkit`) failed TLS trust against `auth.docker.io` due to `AdGuard Personal CA`, whereas `kiri build` (Kiri Forge) loads Windows trust roots (`host-roots.json`) cleanly.
+
+Changes:
+1. Built Windows Host Drive Bridge leveraging Kiri's documented `host.docker.internal` / `host.kiri.internal` host loopback relay (`https://docs.runkiri.com/`):
+   - Created `scripts/drive-bridge.ts`, `scripts/drive-bridge-utils.ts`, and `scripts/drive-bridge.test.ts` (loopback-only `127.0.0.1:38481`, `X-Bridge-Token` auth, traversal-safe path validation, drive enumeration, `stat`, `/list`, `/walk` with mid-scan disconnect detection, HTTP `206` Range streaming, `/mkdir`, and streaming `/upload`, returning `503 offline: true` when drives disconnect).
+   - Created `scripts/start-drive-bridge.bat` and `scripts/stop-drive-bridge.bat` (auto-starting hidden background bridge + registering Windows Startup shortcut `MediaGalleryDriveBridge.lnk`).
+2. Integrated Host Drive Bridge cleanly across Next.js backend:
+   - Created `lib/host-bridge.ts`, `lib/media-mime.ts`, and `lib/media-upload-paths.ts` (eliminating MIME and unique-path duplication).
+   - Updated `lib/server-utils.ts` (`isDisconnectErrno`), `lib/media-upload.ts`, `lib/backup-healing.ts` (`discoverConnectedDrivesAsync`, `asyncFileExists`), `lib/backup-restore.ts`, `app/api/media/folders/route.ts`, `app/api/media/file/route.ts` (`503` on offline drive + Range streaming), `app/api/media/subfolders/route.ts`, `app/api/media/mkdir/route.ts`, and `app/api/media/upload/route.ts`.
+3. Hardened Python workers and scan cache:
+   - Created `scripts/host_bridge_client.py` shared across `scripts/scanner.py` and `scripts/preview_generator.py`.
+   - Updated `scripts/scanner.py` to scan via Host Drive Bridge (with local `ENODEV`/`EIO` `onerror` disconnect detection instead of reporting 0 files).
+   - Updated `app/api/media/scan/route.ts` to preserve previously indexed files for temporarily disconnected drives while surfacing `unmountedFolders`.
+   - Updated `scripts/preview_generator.py` to fetch images/stream videos over Host Drive Bridge and defer/re-queue preview tasks with exponential backoff when an external drive is temporarily offline.
+4. Updated Docker/Kiri setup, Windows power hygiene, UI, and documentation:
+   - Removed static `C:\` and `F:\` bind mounts from `docker-compose.yml` and added `HOST_BRIDGE_URL` / `HOST_BRIDGE_TOKEN` (`.env` updated too).
+   - Updated `run.bat` and `run.sh` to disable Windows `DISKIDLE` (`0`) and USB selective suspend (`0`), start `scripts/start-drive-bridge.bat`, and prefer Kiri Forge (`kiri.exe build`) when the `kiri` context is active.
+   - Updated `components/IndexingProgressBanner.tsx`, `app/dashboard/settings/page.tsx`, and `docs.md` across root, `lib/`, `scripts/`, `app/api/`, `app/dashboard/`, and `components/`.
+5. Verification:
+   - Applied Windows `powercfg` settings (`DISKIDLE=0`, USB selective suspend `0` on AC & DC).
+   - `bun test`: 56 pass, 0 fail across 12 files (`183 expect()` calls).
+   - `python -m py_compile scripts/host_bridge_client.py scripts/scanner.py scripts/preview_generator.py`: exited 0.
+   - `bun run lint`: exited 0.
+   - `bun run build`: 41/41 routes compiled with 0 errors.
+   - Built `media-gallery-web:latest` cleanly via `kiri.exe build -t media-gallery-web:latest .` and started `media_gallery_redis` + `media_gallery_app` (`Up`, `healthy`).
+   - Verified inside `media_gallery_app`: `python3 /app/scripts/scanner.py "F:\1"` discovered 2,323 files across 15 folders via `host.docker.internal:38481`; `scanner.py "Z:\disconnected"` returned `unmounted: true, offline: true`; `preview_generator.py --single` generated thumbnail + hover preview over HTTP Range; `http://127.0.0.1:38479/api/health` returned `200 {"ok":true}`.
+Status: Completed.

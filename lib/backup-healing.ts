@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveServerPath } from "@/lib/server-utils";
+import {
+  bridgeGetDrives,
+  bridgeStat,
+  shouldUseHostBridgeForPath,
+} from "@/lib/host-bridge";
 
 export interface ConnectedDrive {
   id: string; // e.g. "c", "d", "f", "host_media"
@@ -151,6 +156,41 @@ export function discoverConnectedDrives(): ConnectedDrive[] {
 }
 
 /**
+ * Discovers connected drives via Windows Host Drive Bridge (when running in Kiri/Docker)
+ * merged with any locally visible container mounts.
+ */
+export async function discoverConnectedDrivesAsync(): Promise<ConnectedDrive[]> {
+  const drives: ConnectedDrive[] = [];
+  const seenIds = new Set<string>();
+
+  const bridgeDrives = await bridgeGetDrives();
+  if (bridgeDrives) {
+    for (const bd of bridgeDrives) {
+      const id = bd.id.toLowerCase();
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        drives.push({
+          id,
+          label: bd.label || `Windows Drive ${bd.letter}:\\`,
+          basePath: bd.basePath,
+          type: "windows",
+        });
+      }
+    }
+  }
+
+  for (const localDrive of discoverConnectedDrives()) {
+    const id = localDrive.id.toLowerCase();
+    if (!seenIds.has(id)) {
+      seenIds.add(id);
+      drives.push(localDrive);
+    }
+  }
+
+  return drives;
+}
+
+/**
  * Extracts the drive identifier and relative subpath from a given file path.
  * Supports:
  * - "/host_drives/f/media/vid.mp4" -> driveId: "f", subpath: "media/vid.mp4"
@@ -258,6 +298,13 @@ export function substituteDrivePath(
  * Prevents hanging on unresponsive network drives or dead mounts.
  */
 export async function asyncFileExists(targetPath: string, timeoutMs: number = 1200): Promise<boolean> {
+  if (shouldUseHostBridgeForPath(targetPath)) {
+    const st = await bridgeStat(targetPath, timeoutMs);
+    if (st.reachable) {
+      return st.exists && !st.offline;
+    }
+  }
+
   const resolved = resolveServerPath(targetPath);
   return new Promise<boolean>((resolve) => {
     let settled = false;
@@ -325,7 +372,7 @@ export async function analyzeAndHealMediaPaths(
   items: Array<{ path: string; name?: string; type?: string; folder?: string }>,
   concurrency: number = 16
 ): Promise<BackupHealingAuditReport> {
-  const connectedDrives = discoverConnectedDrives();
+  const connectedDrives = await discoverConnectedDrivesAsync();
 
   // Track drive counts for intelligent mapping proposals
   // Key: `${sourceDriveId}->${targetDriveId}`

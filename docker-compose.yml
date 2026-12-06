@@ -38,6 +38,8 @@ services:
       - REDIS_HOST=redis
       - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET:-CwYFhm1l4L4Vb30mm4SgTSf558hAd8ZV}
       - BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:38479}
+      - HOST_BRIDGE_URL=${HOST_BRIDGE_URL:-http://host.docker.internal:38481}
+      - HOST_BRIDGE_TOKEN=${HOST_BRIDGE_TOKEN:-media-gallery-local-bridge}
     deploy:
       resources:
         limits:
@@ -57,8 +59,6 @@ services:
     volumes:
       - db_data:/app/prisma_db
       - ${HOST_MEDIA_PATH:-./}:/host_media
-      - ${HOST_DRIVE_C:-C:\}:/host_drives/c
-      - ${HOST_DRIVE_F:-F:\}:/host_drives/f
     depends_on:
       redis:
         condition: service_healthy

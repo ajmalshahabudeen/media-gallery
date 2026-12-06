@@ -16,6 +16,7 @@ import {
   sanitizeFileName,
   uniqueFilePath,
 } from "@/lib/media-upload";
+import { bridgeMkdir, bridgeUploadFile, shouldUseHostBridgeForPath } from "@/lib/host-bridge";
 
 interface CachedScan {
   scannedFolders?: string[];
@@ -80,11 +81,28 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  try {
-    fs.mkdirSync(destMatch.resolvedTarget, { recursive: true });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Could not create destination folder";
-    return NextResponse.json({ error: message }, { status: 500 });
+  const useBridge = shouldUseHostBridgeForPath(destPath);
+  let bridgeUsedForMkdir = false;
+  if (useBridge) {
+    const mk = await bridgeMkdir(destPath);
+    if (mk.reachable) {
+      bridgeUsedForMkdir = true;
+      if (!mk.ok) {
+        return NextResponse.json(
+          { error: mk.error || "Destination drive is temporarily disconnected" },
+          { status: mk.offline ? 503 : 500 }
+        );
+      }
+    }
+  }
+
+  if (!bridgeUsedForMkdir) {
+    try {
+      fs.mkdirSync(destMatch.resolvedTarget, { recursive: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not create destination folder";
+      return NextResponse.json({ error: message }, { status: 500 });
+    }
   }
 
   const uploaded: {
@@ -120,8 +138,32 @@ export async function POST(request: NextRequest) {
     }
 
     try {
-      const destFile = uniqueFilePath(destMatch.resolvedTarget, safeName);
       const buffer = Buffer.from(await file.arrayBuffer());
+      if (useBridge) {
+        const up = await bridgeUploadFile(destPath, safeName, buffer);
+        if (up.reachable) {
+          if (!up.ok || !up.destFile) {
+            errors.push({ name: safeName, error: up.error || "Failed to write file via drive bridge" });
+            continue;
+          }
+          const finalName = up.fileName || path.win32.basename(up.destFile);
+          const ext = getExtension(finalName);
+          uploaded.push({
+            id: `${up.destFile}_${(up.mtimeMs || Date.now()) / 1000}`,
+            name: finalName,
+            path: up.destFile,
+            folder: folderLabel,
+            size: up.size ?? buffer.length,
+            extension: ext,
+            type: kind,
+            mimeType: guessMime(finalName, file.type),
+            modifiedAt: new Date(up.mtimeMs || Date.now()).toISOString(),
+          });
+          continue;
+        }
+      }
+
+      const destFile = uniqueFilePath(destMatch.resolvedTarget, safeName);
       fs.writeFileSync(destFile, buffer);
       const stat = fs.statSync(destFile);
       const finalName = path.basename(destFile);

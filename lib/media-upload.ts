@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { resolveServerPath } from "@/lib/server-utils";
+import { findUniqueFilePath } from "@/lib/media-upload-paths";
 import { normalizeCanonicalPath } from "@/lib/utils";
 
 export const IMAGE_EXTENSIONS = new Set([
@@ -155,15 +156,7 @@ export function guessMime(fileName: string, fallback?: string | null): string {
 }
 
 export function uniqueFilePath(dir: string, fileName: string): string {
-  const ext = path.extname(fileName);
-  const stem = path.basename(fileName, ext);
-  let candidate = path.join(/* turbopackIgnore: true */ dir, fileName);
-  let i = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${stem} (${i})${ext}`);
-    i += 1;
-  }
-  return candidate;
+  return findUniqueFilePath(dir, fileName);
 }
 
 export function isResolvedInside(childResolved: string, parentResolved: string): boolean {

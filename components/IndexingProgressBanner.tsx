@@ -27,7 +27,7 @@ export function IndexingProgressBanner() {
               ))}
             </div>
             <p className="text-[11px] opacity-90 mt-1">
-              Tip: Set <code className="font-mono bg-background/60 px-1 py-0.5 rounded">HOST_MEDIA_PATH</code> in environment variables or copy media into your project directory.
+              Tip: If using Windows + Kiri, ensure the Host Drive Bridge is running (<code className="font-mono bg-background/60 px-1 py-0.5 rounded">scripts/start-drive-bridge.bat</code> or <code className="font-mono bg-background/60 px-1 py-0.5 rounded">run.bat</code>) and reconnect the external drive. Previously indexed files stay preserved until the drive comes back online.
             </p>
           </CardContent>
         </Card>

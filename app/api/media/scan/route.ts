@@ -4,11 +4,63 @@ import { spawn } from "child_process";
 import path from "path";
 import { prisma } from "@/lib/prisma";
 import { getCache, setCache } from "@/lib/redis";
+import { normalizeCanonicalPath } from "@/lib/utils";
 import {
   resetIndexingProgress,
   setIndexingProgress,
   completeIndexingProgress,
 } from "@/lib/progressStore";
+
+interface ScannedMediaItem {
+  id?: string;
+  name?: string;
+  path?: string;
+  folder?: string;
+  size?: number;
+  extension?: string;
+  type?: string;
+  mimeType?: string;
+  modifiedAt?: string;
+}
+
+interface CachedScanPayload {
+  scannedFolders?: string[];
+  unmountedFolders?: { path: string; error: string }[];
+  totalFiles?: number;
+  folders?: string[];
+  files?: ScannedMediaItem[];
+  scannedAt?: string;
+}
+
+const EXCLUDED_PATH_SEGMENTS = [
+  "/node_modules/",
+  "/.git/",
+  "/.next/",
+  "/prisma/",
+  "/caddy_data/",
+  "/db_data/",
+  "/mobile/",
+];
+
+const EXCLUDED_FOLDER_NAMES = ["node_modules", ".git", ".next", "prisma", "mobile"];
+
+function isAllowedMediaPath(filePath?: string): boolean {
+  if (!filePath) return false;
+  const p = filePath.replace(/\\/g, "/");
+  return !EXCLUDED_PATH_SEGMENTS.some((seg) => p.includes(seg));
+}
+
+function isAllowedFolderName(folderName: string): boolean {
+  return !EXCLUDED_FOLDER_NAMES.some((name) => folderName.includes(name));
+}
+
+function isPathInsideAnyRoot(filePath: string, canonicalRoots: string[]): boolean {
+  const canon = normalizeCanonicalPath(filePath);
+  return canonicalRoots.some((root) => {
+    const prefix = root.endsWith("/") ? root : `${root}/`;
+    return canon === root || canon.startsWith(prefix);
+  });
+}
 
 export async function GET(request: NextRequest) {
   const session = await getUserSession(request);
@@ -24,28 +76,10 @@ export async function GET(request: NextRequest) {
   const cacheKey = `media_scan_result_${userId}`;
 
   if (!force) {
-    const cached = await getCache<{ files?: { path?: string }[]; folders?: string[] }>(cacheKey);
+    const cached = await getCache<CachedScanPayload>(cacheKey);
     if (cached) {
-      const sanitizedFiles = (cached.files || []).filter((f) => {
-        const p = f.path ? f.path.replace(/\\/g, "/") : "";
-        return (
-          !p.includes("/node_modules/") &&
-          !p.includes("/.git/") &&
-          !p.includes("/.next/") &&
-          !p.includes("/prisma/") &&
-          !p.includes("/caddy_data/") &&
-          !p.includes("/db_data/") &&
-          !p.includes("/mobile/")
-        );
-      });
-      const sanitizedFolders = (cached.folders || []).filter(
-        (f) =>
-          !f.includes("node_modules") &&
-          !f.includes(".git") &&
-          !f.includes(".next") &&
-          !f.includes("prisma") &&
-          !f.includes("mobile")
-      );
+      const sanitizedFiles = (cached.files || []).filter((f) => isAllowedMediaPath(f.path));
+      const sanitizedFolders = (cached.folders || []).filter(isAllowedFolderName);
       return NextResponse.json({
         ...cached,
         files: sanitizedFiles,
@@ -93,10 +127,12 @@ async function performScan(userId: string, cacheKey: string) {
       return NextResponse.json({ ...emptyScanData, fromCache: false });
     }
 
+    const previousCached = await getCache<CachedScanPayload>(cacheKey);
+
     await resetIndexingProgress(folderPaths);
 
     const scriptPath = path.join(process.cwd(), "scripts", "scanner.py");
-    const allFiles: unknown[] = [];
+    const allFiles: ScannedMediaItem[] = [];
     const allFoldersSet = new Set<string>();
     const unmountedFolders: { path: string; error: string }[] = [];
 
@@ -104,29 +140,31 @@ async function performScan(userId: string, cacheKey: string) {
       await runScannerForPath(scriptPath, targetPath, allFiles, allFoldersSet, unmountedFolders);
     }
 
-    const filteredFiles = (allFiles as { path?: string }[]).filter((f) => {
-      const p = f.path ? f.path.replace(/\\/g, "/") : "";
-      return (
-        !p.includes("/node_modules/") &&
-        !p.includes("/.git/") &&
-        !p.includes("/.next/") &&
-        !p.includes("/prisma/") &&
-        !p.includes("/caddy_data/") &&
-        !p.includes("/db_data/") &&
-        !p.includes("/mobile/")
+    // Preserve previously cached files belonging to temporarily disconnected/offline drives
+    // so an accidental USB HDD disconnect never wipes out the indexed media gallery.
+    if (unmountedFolders.length > 0 && previousCached?.files?.length) {
+      const unmountedCanonRoots = unmountedFolders
+        .map((u) => normalizeCanonicalPath(u.path))
+        .filter(Boolean);
+      const seenCanonPaths = new Set(
+        allFiles.map((f) => (f.path ? normalizeCanonicalPath(f.path) : "")).filter(Boolean)
       );
-    });
 
-    const filteredFolders = Array.from(allFoldersSet)
-      .filter(
-        (f) =>
-          !f.includes("node_modules") &&
-          !f.includes(".git") &&
-          !f.includes(".next") &&
-          !f.includes("prisma") &&
-          !f.includes("mobile")
-      )
-      .sort();
+      for (const prevFile of previousCached.files) {
+        if (!prevFile.path) continue;
+        const canon = normalizeCanonicalPath(prevFile.path);
+        if (!seenCanonPaths.has(canon) && isPathInsideAnyRoot(prevFile.path, unmountedCanonRoots)) {
+          seenCanonPaths.add(canon);
+          allFiles.push(prevFile);
+          if (prevFile.folder && prevFile.folder !== "/") {
+            allFoldersSet.add(prevFile.folder);
+          }
+        }
+      }
+    }
+
+    const filteredFiles = allFiles.filter((f) => isAllowedMediaPath(f.path));
+    const filteredFolders = Array.from(allFoldersSet).filter(isAllowedFolderName).sort();
 
     const scanData = {
       scannedFolders: folderPaths,
@@ -150,7 +188,7 @@ async function performScan(userId: string, cacheKey: string) {
 function runScannerForPath(
   scriptPath: string,
   targetPath: string,
-  allFiles: unknown[],
+  allFiles: ScannedMediaItem[],
   allFoldersSet: Set<string>,
   unmountedFolders: { path: string; error: string }[]
 ): Promise<void> {
@@ -184,8 +222,7 @@ function runScannerForPath(
     });
 
     pyProcess.stdout.on("data", (data: Buffer) => {
-      const text = data.toString();
-      stdoutData += text;
+      stdoutData += data.toString();
     });
 
     pyProcess.on("close", (code) => {

@@ -1,6 +1,19 @@
 import fs from "fs";
 import path from "path";
 
+export function isDisconnectErrno(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  return (
+    code === "ENODEV" ||
+    code === "ENXIO" ||
+    code === "EIO" ||
+    code === "ESTALE" ||
+    code === "ETIMEDOUT" ||
+    code === "EBUSY"
+  );
+}
+
 export function resolveServerPath(targetPath: string): string {
   if (!targetPath) return targetPath;
   const normPath = targetPath.replace(/\\/g, "/").trim();

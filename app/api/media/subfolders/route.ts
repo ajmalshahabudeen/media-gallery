@@ -3,6 +3,7 @@ import { getUserSession } from "@/lib/auth-utils";
 import { prisma } from "@/lib/prisma";
 import { resolveServerPath } from "@/lib/server-utils";
 import { findLibraryForPath, joinStoredPath, listImmediateSubfolders } from "@/lib/media-upload";
+import { bridgeListSubfolders, shouldUseHostBridgeForPath } from "@/lib/host-bridge";
 
 export async function GET(request: NextRequest) {
   const session = await getUserSession(request);
@@ -39,8 +40,26 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Folder is outside your media library" }, { status: 403 });
   }
 
-  const resolvedParent = resolveServerPath(parentPath);
-  const children = listImmediateSubfolders(resolvedParent).map((child) => ({
+  let rawFolders: { name: string }[] | null = null;
+  if (shouldUseHostBridgeForPath(parentPath)) {
+    const bridged = await bridgeListSubfolders(parentPath);
+    if (bridged.reachable) {
+      if (bridged.offline) {
+        return NextResponse.json(
+          { error: bridged.error || "Drive is temporarily disconnected", offline: true, folders: [] },
+          { status: 503 }
+        );
+      }
+      rawFolders = bridged.folders;
+    }
+  }
+
+  if (rawFolders === null) {
+    const resolvedParent = resolveServerPath(parentPath);
+    rawFolders = listImmediateSubfolders(resolvedParent);
+  }
+
+  const children = rawFolders.map((child) => ({
     name: child.name,
     path: joinStoredPath(parentPath, child.name),
   }));

@@ -4,6 +4,11 @@ import fs from "fs";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { resolveServerPath } from "@/lib/server-utils";
+import {
+  bridgeStat,
+  isWindowsOrHostDrivePath,
+  shouldUseHostBridgeForPath,
+} from "@/lib/host-bridge";
 
 export async function GET() {
   try {
@@ -46,9 +51,32 @@ export async function POST(request: NextRequest) {
     const targetPath = folderPath.trim();
     const resolvedPath = resolveServerPath(targetPath);
 
-    if (!fs.existsSync(resolvedPath)) {
+    let folderReady = false;
+    if (shouldUseHostBridgeForPath(targetPath)) {
+      const st = await bridgeStat(targetPath, 2500);
+      if (st.reachable) {
+        if (st.offline) {
+          return NextResponse.json(
+            { error: `Drive for '${folderPath}' is currently disconnected. Reconnect it and try again.` },
+            { status: 503 }
+          );
+        }
+        if (!st.exists || !st.isDirectory) {
+          return NextResponse.json(
+            { error: `Folder path does not exist on Windows host: ${folderPath}` },
+            { status: 400 }
+          );
+        }
+        folderReady = true;
+      }
+    }
+
+    if (!folderReady && !fs.existsSync(resolvedPath)) {
+      const hint = isWindowsOrHostDrivePath(targetPath)
+        ? ` Ensure the Windows Host Drive Bridge is running (run.bat or scripts/start-drive-bridge.bat) and the drive is connected.`
+        : "";
       return NextResponse.json(
-        { error: `Folder path does not exist or is not mounted on the server: ${folderPath}` },
+        { error: `Folder path does not exist or is not mounted on the server: ${folderPath}.${hint}` },
         { status: 400 }
       );
     }

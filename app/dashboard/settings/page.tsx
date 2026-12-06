@@ -264,7 +264,7 @@ export default function SettingsPage() {
 
             <div className="rounded border p-3 bg-muted/20 text-xs flex flex-col gap-1.5 text-muted-foreground">
               <span className="font-semibold text-foreground">Supported Path Formats:</span>
-              <span>• <strong>Windows Local / External Drives:</strong> <code className="text-primary font-mono">C:\Users\Name\Pictures</code>, <code className="text-primary font-mono">F:\1</code>, <code className="text-primary font-mono">D:\Videos</code> (dynamically bridged on-demand).</span>
+              <span>• <strong>Windows Local / External Drives:</strong> <code className="text-primary font-mono">C:\Users\Name\Pictures</code>, <code className="text-primary font-mono">F:\1</code>, <code className="text-primary font-mono">D:\Videos</code> (served live via the Windows Host Drive Bridge — recovers automatically after USB drive disconnects).</span>
               <span>• <strong>Linux / macOS:</strong> <code className="text-primary font-mono">/home/user/Videos</code> or <code className="text-primary font-mono">/media/drive</code></span>
               <span>• <strong>Docker Mount:</strong> <code className="text-primary font-mono">/host_media</code></span>
             </div>

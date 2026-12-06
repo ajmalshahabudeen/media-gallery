@@ -1,80 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import fs from "node:fs";
 import { Readable } from "node:stream";
-import path from "node:path";
 import { getUserSession, isPathAuthorized } from "@/lib/auth-utils";
 import { isAvMimeType, resolveByteRange } from "@/lib/byte-range";
-import { resolveServerPath } from "@/lib/server-utils";
+import { getMediaMimeType } from "@/lib/media-mime";
+import { isDisconnectErrno, resolveServerPath } from "@/lib/server-utils";
+import {
+  bridgeOpenFileResponse,
+  bridgeStat,
+  shouldUseHostBridgeForPath,
+} from "@/lib/host-bridge";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-function getMimeType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".png":
-      return "image/png";
-    case ".gif":
-      return "image/gif";
-    case ".webp":
-      return "image/webp";
-    case ".svg":
-      return "image/svg+xml";
-    case ".bmp":
-      return "image/bmp";
-    case ".ico":
-      return "image/x-icon";
-    case ".avif":
-      return "image/avif";
-    case ".mp4":
-      return "video/mp4";
-    case ".webm":
-      return "video/webm";
-    case ".mkv":
-      return "video/x-matroska";
-    case ".mov":
-      return "video/quicktime";
-    case ".avi":
-      return "video/x-msvideo";
-    case ".ogv":
-      return "video/ogg";
-    case ".3gp":
-      return "video/3gpp";
-    case ".mp3":
-      return "audio/mpeg";
-    case ".wav":
-      return "audio/wav";
-    case ".ogg":
-    case ".oga":
-      return "audio/ogg";
-    case ".flac":
-      return "audio/flac";
-    case ".m4a":
-      return "audio/mp4";
-    case ".aac":
-      return "audio/aac";
-    case ".pdf":
-      return "application/pdf";
-    case ".json":
-      return "application/json";
-    case ".txt":
-      return "text/plain";
-    case ".html":
-      return "text/html";
-    case ".css":
-      return "text/css";
-    case ".js":
-    case ".mjs":
-    case ".ts":
-    case ".tsx":
-      return "text/plain";
-    default:
-      return "application/octet-stream";
-  }
-}
 
 function openFileWebStream(
   resolvedPath: string,
@@ -105,6 +43,8 @@ function openFileWebStream(
 }
 
 type FileMeta = {
+  source: "bridge" | "local";
+  rawPath: string;
   resolvedPath: string;
   fileSize: number;
   contentType: string;
@@ -121,17 +61,52 @@ async function authorizeFile(request: NextRequest): Promise<FileMeta | NextRespo
     return NextResponse.json({ error: "Missing file path parameter" }, { status: 400 });
   }
 
-  const resolvedPath = resolveServerPath(filePathParam);
   const isAdmin = (session.user as { role?: string }).role === "admin";
   const authorized = await isPathAuthorized(filePathParam, session.user.id, isAdmin);
   if (!authorized) {
     return NextResponse.json({ error: "Access denied to this file" }, { status: 403 });
   }
 
+  if (shouldUseHostBridgeForPath(filePathParam)) {
+    const st = await bridgeStat(filePathParam, 2500);
+    if (st.reachable) {
+      if (st.offline) {
+        return NextResponse.json(
+          {
+            error: st.error || "External drive is temporarily disconnected. It will recover once reconnected.",
+            offline: true,
+          },
+          { status: 503, headers: { "Retry-After": "3" } }
+        );
+      }
+      if (!st.exists) {
+        return NextResponse.json({ error: "File not found" }, { status: 404 });
+      }
+      if (st.isDirectory) {
+        return NextResponse.json({ error: "Specified path is a directory" }, { status: 400 });
+      }
+      const targetName = st.resolvedPath || filePathParam;
+      return {
+        source: "bridge",
+        rawPath: filePathParam,
+        resolvedPath: targetName,
+        fileSize: st.size,
+        contentType: getMediaMimeType(targetName),
+      };
+    }
+  }
+
+  const resolvedPath = resolveServerPath(filePathParam);
   let stat: fs.Stats;
   try {
     stat = await fs.promises.stat(resolvedPath);
-  } catch {
+  } catch (err) {
+    if (isDisconnectErrno(err)) {
+      return NextResponse.json(
+        { error: "External drive is temporarily disconnected.", offline: true },
+        { status: 503, headers: { "Retry-After": "3" } }
+      );
+    }
     return NextResponse.json({ error: "File not found" }, { status: 404 });
   }
 
@@ -140,9 +115,11 @@ async function authorizeFile(request: NextRequest): Promise<FileMeta | NextRespo
   }
 
   return {
+    source: "local",
+    rawPath: filePathParam,
     resolvedPath,
     fileSize: stat.size,
-    contentType: getMimeType(resolvedPath),
+    contentType: getMediaMimeType(resolvedPath),
   };
 }
 
@@ -162,32 +139,7 @@ function fileHeaders(
   return headers;
 }
 
-export async function HEAD(request: NextRequest) {
-  const meta = await authorizeFile(request);
-  if (meta instanceof NextResponse) return meta;
-
-  const isFull =
-    request.nextUrl.searchParams.get("full") === "1" ||
-    request.headers.get("x-full-file") === "1";
-
-  const resolved = resolveByteRange(request.headers.get("range"), meta.fileSize, {
-    forcePartialForFull: !isFull && isAvMimeType(meta.contentType) && meta.fileSize > 0,
-    bypassMaxChunk: isFull,
-  });
-  if (!resolved.ok) {
-    return new NextResponse(null, {
-      status: 416,
-      headers: { "Content-Range": `bytes */${meta.fileSize}` },
-    });
-  }
-
-  return new NextResponse(null, {
-    status: resolved.range.status,
-    headers: fileHeaders(meta, resolved.range),
-  });
-}
-
-export async function GET(request: NextRequest) {
+async function handleMediaFileRequest(request: NextRequest, isHead: boolean): Promise<NextResponse> {
   const meta = await authorizeFile(request);
   if (meta instanceof NextResponse) return meta;
 
@@ -208,8 +160,39 @@ export async function GET(request: NextRequest) {
     }
 
     const { start, end, status, contentLength } = resolved.range;
-    if (contentLength === 0) {
+    if (isHead || contentLength === 0) {
       return new NextResponse(null, {
+        status,
+        headers: fileHeaders(meta, resolved.range),
+      });
+    }
+
+    if (meta.source === "bridge") {
+      const bridged = await bridgeOpenFileResponse(
+        meta.rawPath,
+        "GET",
+        `bytes=${start}-${end}`,
+        request.signal
+      );
+      if (!bridged.reachable || !bridged.response) {
+        return NextResponse.json(
+          { error: "Host drive bridge disconnected", offline: true },
+          { status: 503, headers: { "Retry-After": "3" } }
+        );
+      }
+      if (bridged.response.status === 503) {
+        return NextResponse.json(
+          { error: "External drive is temporarily disconnected.", offline: true },
+          { status: 503, headers: { "Retry-After": "3" } }
+        );
+      }
+      if (!bridged.response.ok || !bridged.response.body) {
+        return NextResponse.json(
+          { error: "File not found" },
+          { status: bridged.response.status === 404 ? 404 : 502 }
+        );
+      }
+      return new NextResponse(bridged.response.body, {
         status,
         headers: fileHeaders(meta, resolved.range),
       });
@@ -220,7 +203,21 @@ export async function GET(request: NextRequest) {
       status,
       headers: fileHeaders(meta, resolved.range),
     });
-  } catch {
+  } catch (err) {
+    if (isDisconnectErrno(err)) {
+      return NextResponse.json(
+        { error: "External drive disconnected while streaming.", offline: true },
+        { status: 503, headers: { "Retry-After": "3" } }
+      );
+    }
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
+}
+
+export async function HEAD(request: NextRequest) {
+  return handleMediaFileRequest(request, true);
+}
+
+export async function GET(request: NextRequest) {
+  return handleMediaFileRequest(request, false);
 }

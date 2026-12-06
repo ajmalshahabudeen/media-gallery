@@ -37,6 +37,12 @@ if ! docker info &> /dev/null; then
 fi
 echo "  + Docker daemon is active."
 
+# Start Windows Host Drive Bridge automatically when launched from Git Bash / MSYS on Windows
+if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]] && command -v cmd.exe &> /dev/null; then
+    echo "  + Starting Windows Host Drive Bridge..."
+    cmd.exe /c "scripts\\start-drive-bridge.bat" || true
+fi
+
 # 4. Check existing container status
 echo "[2/4] Checking container status..."
 if docker ps --format '{{.Names}}' | grep -q "^media_gallery_app$"; then

@@ -4,7 +4,11 @@ Python background workers, media indexers, and CLI administration utilities.
 
 ## Files
 
-- `scanner.py` — Multiprocessing filesystem media indexer writing file metadata to Redis and pushing preview jobs.
-- `preview_generator.py` — Background daemon generating WebP image thumbnails and video hover sneak peeks into Redis.
+- `drive-bridge.ts` — Lightweight Windows HTTP/Range host drive bridge listening strictly on `127.0.0.1:38481` (reached from Kiri containers via `host.docker.internal`), providing authenticated `/drives`, `/stat`, `/list`, `/walk`, `/file`, `/mkdir`, and `/upload` endpoints that survive USB HDD disconnects/reconnects without stale WSL2 9p mounts or Kiri `rprivate` bind-mount failures.
+- `drive-bridge-utils.ts` / `drive-bridge.test.ts` — Pure Windows/container path validation, traversal guards, disconnect errno detection, `.env` loader, and Bun unit tests.
+- `start-drive-bridge.bat` / `stop-drive-bridge.bat` — Windows background launcher (with per-user Startup shortcut registration) and stopper for `drive-bridge.ts`.
+- `host_bridge_client.py` — Shared Python HTTP client for `scanner.py` and `preview_generator.py` to talk to `scripts/drive-bridge.ts` via `host.docker.internal` / `host.kiri.internal`.
+- `scanner.py` — Multiprocessing/Host-Bridge filesystem media indexer writing file metadata to Redis, pushing preview jobs, and detecting mid-scan drive disconnects (`ENODEV`/`EIO`/offline) instead of returning 0 files.
+- `preview_generator.py` — Background daemon generating WebP image thumbnails and video hover sneak peeks into Redis via local disk or Host Drive Bridge HTTP streams, deferring/re-queuing tasks with backoff when external drives temporarily disconnect.
 - `make-admin.ts` — Bun CLI script to promote a user email to the `admin` role in SQLite.
 - `redgifs_service.py` — Local `aiohttp` + CLI microservice built strictly on `scrazzz/redgifs` (`redgifs.aio.API`), supporting `/v2/auth/temporary` (`api.login()`) guest token caching, optional `X-Redgifs-Token` + `X-Redgifs-User-Agent` account session headers with automatic fallback, `/feed`, `/search`, `/gif`, and Range-supporting `/stream` proxying (avoiding `AsyncRedgifsAPI(session=...)` due to upstream `session is not isinstance(...)` check). Created for Docker container and Next.js backend integration.
