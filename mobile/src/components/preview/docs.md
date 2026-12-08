@@ -8,7 +8,7 @@ Media preview and playback components for the mobile Expo app.
 - `ReelsFeed.tsx` — Vertical paging `FlatList` for the Reels tab supporting both `"local"` Reels (`All` / `Favorites` / Shuffle) and `"redgifs"` Reels (`Trending` / `Top` / `Liked` + `RedgifsSearchModal` with `@creator`/`/niche`/`selectedGifId` jump + Refresh) with identical vertical player UI, viewability-driven active reel playback, Save toast + folder picker integration, optional scoped folder playback mode, modal gallery preview handoff, forced-visible top filter chrome on loading/empty/error states, Go Back + Retry actions when empty (fixing Liked-tab lockups), compact RedGifs top bar, and Android hardware Back handling.
 - `SaveFolderSheet.tsx` — Instagram-style Save toast banner (`SaveToastBanner`) and bottom sheet (`SaveFolderSheet`) for toggling virtual DB save folders (`Main Save` and custom folders), creating new folders inline, and unsaving media.
 - `FilePreviewModal.tsx` — Full-screen modal viewer for images, videos, audio, and documents with drag-to-close gesture, YouTube-style Up Next list, and `resolveMediaFileUrl` / `resolveMediaThumbnailUrl` support for local + RedGifs items.
-- `VideoPlayerView.tsx` — 16:9 inline video player using `expo-video` and `YoutubePlayerOverlay` with fullscreen handoff.
+- `VideoPlayerView.tsx` — Inline and fullscreen playback share one `expo-video` player and video surface. The preview resizes the surface when fullscreen opens or closes.
 - `AudioPlayerView.tsx` — Audio player component using `expo-video`.
 - `ImageViewerView.tsx` — Zoomable/pannable image viewer.
 - `MediaCard.tsx` — Grid/list card renderer for media items and thumbnails (supporting local and RedGifs thumbnails).

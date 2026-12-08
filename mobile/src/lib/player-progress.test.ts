@@ -4,8 +4,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 const playerSources = [
-  ["inline video", "../components/preview/VideoPlayerView.tsx"],
-  ["fullscreen video", "../app/fullscreen-video.tsx"],
+  ["inline and fullscreen video", "../components/preview/VideoPlayerView.tsx"],
   ["audio preview", "../components/preview/AudioPlayerView.tsx"],
   ["Reels", "../components/preview/ReelItem.tsx"],
 ] as const;
@@ -41,8 +40,7 @@ function loadPlayerSetup(relativePath: string) {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   });
   return runInNewContext(outputText, {
-    initialSession: null, isMuted: false, volume: 1, playbackRate: 1,
-    exitingRef: { current: false },
+    isMuted: false,
   });
 }
 

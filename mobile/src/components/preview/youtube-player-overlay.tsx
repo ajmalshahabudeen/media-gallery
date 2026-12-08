@@ -69,7 +69,7 @@ interface SeekBarProps {
 
 function YoutubeSeekBar({ progress, seeking, onSeekStart, onSeekAt, onSeekEnd }: SeekBarProps) {
   const expand = useSharedValue(seeking ? 1 : 0);
-  const barRef = React.useRef<View>(null);
+  const barRef = React.useRef<React.ComponentRef<typeof View>>(null);
   const widthRef = React.useRef(1);
   const originXRef = React.useRef(0);
   const lastRatio = React.useRef(progress);
@@ -143,6 +143,7 @@ interface OverlayProps {
   isPlaying: boolean;
   isMuted: boolean;
   isLoading: boolean;
+  playbackFailed?: boolean;
   isSeeking: boolean;
   position: number;
   duration: number;
@@ -173,6 +174,7 @@ export function YoutubePlayerOverlay({
   isPlaying,
   isMuted,
   isLoading,
+  playbackFailed = false,
   isSeeking,
   position,
   duration,
@@ -288,6 +290,8 @@ export function YoutubePlayerOverlay({
           {onPrevVideo ? (
             <Pressable
               onPress={onPrevVideo}
+              accessibilityRole="button"
+              accessibilityLabel="Previous video"
               disabled={!hasPrev}
               style={[styles.trackHit, !hasPrev && styles.trackDisabled]}
             >
@@ -300,7 +304,7 @@ export function YoutubePlayerOverlay({
             <Text style={styles.skipCaption}>10</Text>
           </Pressable>
 
-          <Pressable onPress={onPlayPause}>
+          <Pressable onPress={onPlayPause} accessibilityRole="button" accessibilityLabel={isPlaying ? "Pause" : "Play"}>
             <Animated.View style={[styles.playHit, playStyle]}>
               {isPlaying ? (
                 <Pause size={fullscreen ? 40 : 34} color="#fff" fill="#fff" />
@@ -323,6 +327,8 @@ export function YoutubePlayerOverlay({
           {onNextVideo ? (
             <Pressable
               onPress={onNextVideo}
+              accessibilityRole="button"
+              accessibilityLabel="Next video"
               disabled={!hasNext}
               style={[styles.trackHit, !hasNext && styles.trackDisabled]}
             >
@@ -353,11 +359,11 @@ export function YoutubePlayerOverlay({
             </Pressable>
           ) : null}
           {fullscreen ? (
-            <Pressable onPress={onBack} hitSlop={10} style={styles.iconHit}>
+            <Pressable onPress={onBack} accessibilityRole="button" accessibilityLabel="Exit fullscreen" hitSlop={10} style={styles.iconHit}>
               <Minimize size={22} color="#fff" />
             </Pressable>
           ) : (
-            <Pressable onPress={onFullscreen} hitSlop={10} style={styles.iconHit}>
+            <Pressable onPress={onFullscreen} accessibilityRole="button" accessibilityLabel="Enter fullscreen" hitSlop={10} style={styles.iconHit}>
               <Maximize size={20} color="#fff" />
             </Pressable>
           )}
@@ -393,7 +399,11 @@ export function YoutubePlayerOverlay({
         </View>
       ) : null}
 
-      {isLoading ? (
+      {playbackFailed ? (
+        <View style={styles.errorBanner} pointerEvents="none">
+          <Text style={styles.errorText}>This video couldn’t be played on this device.</Text>
+        </View>
+      ) : isLoading ? (
         <View style={styles.loading} pointerEvents="none">
           <Animated.View style={[styles.loadingDot, spinStyle]} />
         </View>
@@ -625,6 +635,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  errorBanner: {
+    position: "absolute",
+    alignSelf: "center",
+    bottom: 40,
+    backgroundColor: "rgba(0,0,0,0.8)",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  errorText: { color: "#fff", fontSize: 13 },
   loadingDot: {
     width: 18,
     height: 18,

@@ -105,6 +105,9 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
   const { serverUrl, sessionToken, favorites, files, toggleFavorite, logMediaView } =
     useMobileStore();
   const [current, setCurrent] = useState<MediaFile | null>(file);
+  const [fullscreen, setFullscreen] = useState(false);
+  const enterFullscreen = useCallback(() => setFullscreen(true), []);
+  const exitFullscreen = useCallback(() => setFullscreen(false), []);
   const [visiblePaths, setVisiblePaths] = useState<Record<string, true>>({});
 
   const {
@@ -118,6 +121,7 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
 
   useEffect(() => {
     setCurrent(file);
+    if (!file) setFullscreen(false);
     dragReset();
   }, [file]);
 
@@ -224,7 +228,7 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
     [current?.path, imageSource]
   );
 
-  if (!active) return null;
+  if (!file || !active) return null;
 
   const handleOpenExternal = () => {
     if (mediaUrl) Linking.openURL(mediaUrl);
@@ -245,12 +249,18 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
   const isVideo = active.type === "video";
 
   return (
-    <Modal visible={!!file} animationType={isVideo ? "fade" : "slide"} transparent={isVideo} onRequestClose={onClose}>
+    <Modal
+      visible
+      animationType={isVideo ? "fade" : "slide"}
+      transparent={isVideo}
+      supportedOrientations={isVideo ? ["portrait", "landscape"] : undefined}
+      onRequestClose={fullscreen ? exitFullscreen : onClose}
+    >
       <SafeAreaProvider>
         {isVideo && <Animated.View style={[styles.dragBackdrop, dragBackdropStyle]} pointerEvents="none" />}
         <Animated.View style={[styles.container, isVideo && styles.containerVideo, isVideo && dragContainerStyle]}>
-          <StatusBar style="light" />
-          <ModalSafeTop color={isVideo ? "#0f0f0f" : "#000000"} />
+          <StatusBar style="light" hidden={fullscreen} />
+          {!fullscreen && <ModalSafeTop color={isVideo ? "#0f0f0f" : "#000000"} />}
 
         {!isVideo ? (
           <View style={styles.header}>
@@ -278,7 +288,10 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
           </View>
         ) : null}
 
-        <View style={[styles.mediaArea, isVideo && styles.mediaAreaVideo]}>
+        <View
+          style={[styles.mediaArea, isVideo && !fullscreen && styles.mediaAreaVideo]}
+          {...(isVideo && !fullscreen ? dragPanHandlers : {})}
+        >
           {active.type === "image" && (
             <FlatList
               ref={imageListRef}
@@ -313,34 +326,21 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
             />
           )}
           {isVideo && (
-            <View {...dragPanHandlers}>
-              <VideoPlayerView
-                key={active.path}
-                uri={mediaUrl}
-                onOpenExternal={handleOpenExternal}
-                title={active.name}
-                hasPrev={!!neighbors.prev}
-                hasNext={!!neighbors.next}
-                onPrevVideo={() => {
-                  if (neighbors.prev) handleSelectNext(neighbors.prev);
-                }}
-                onNextVideo={() => {
-                  if (neighbors.next) handleSelectNext(neighbors.next);
-                }}
-                playlist={videoSource.map((item) => ({
-                  uri: resolveMediaFileUrl(serverUrl, item, sessionToken),
-                  title: item.name,
-                }))}
-                playlistIndex={Math.max(
-                  0,
-                  videoSource.findIndex((item) => item.path === active.path)
-                )}
-                onSelectIndex={(index) => {
-                  const next = videoSource[index];
-                  if (next) handleSelectNext(next);
-                }}
-              />
-            </View>
+            <VideoPlayerView
+              uri={mediaUrl}
+              title={active.name}
+              fullscreen={fullscreen}
+              onEnterFullscreen={enterFullscreen}
+              onExitFullscreen={exitFullscreen}
+              hasPrev={!!neighbors.prev}
+              hasNext={!!neighbors.next}
+              onPrevVideo={() => {
+                if (neighbors.prev) handleSelectNext(neighbors.prev);
+              }}
+              onNextVideo={() => {
+                if (neighbors.next) handleSelectNext(neighbors.next);
+              }}
+            />
           )}
           {active.type === "audio" && (
             <AudioPlayerView
@@ -366,7 +366,7 @@ export const FilePreviewModal: React.FC<Props> = ({ file, onClose, playlist }) =
           )}
         </View>
 
-        {isVideo ? (
+        {fullscreen ? null : isVideo ? (
           <View style={styles.watchPane}>
             <View style={styles.watchInfo} {...dragPanHandlers}>
               <View style={styles.watchTitleRow}>

@@ -2,23 +2,23 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   View,
   StyleSheet,
-  Dimensions,
+  useWindowDimensions,
   PanResponder,
   GestureResponderEvent,
   PanResponderGestureState,
 } from "react-native";
-import { useRouter, useFocusEffect } from "expo-router";
+import { useFocusEffect } from "expo-router";
+import * as ScreenOrientation from "expo-screen-orientation";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { YoutubePlayerOverlay, nextPlaybackRate } from "./youtube-player-overlay";
-import {
-  setPlaybackSession,
-  getPlaybackSession,
-  takePlaybackResume,
-  shouldIgnoreLandscapeOpen,
-  type PlaybackItem,
-} from "../../lib/playback-session";
 
-const { width: SCREEN_WIDTH } = Dimensions.get("window");
+let Brightness: { getBrightnessAsync?: () => Promise<number>; setBrightnessAsync?: (v: number) => Promise<void> } | null =
+  null;
+try {
+  Brightness = require("expo-brightness");
+} catch {
+  Brightness = null;
+}
 
 const DOUBLE_TAP_MS = 300;
 const ZONE_LEFT = 0.35;
@@ -26,18 +26,20 @@ const ZONE_RIGHT = 0.65;
 const SCRUB_DX_THRESHOLD = 14;
 const SCRUB_AXIS_RATIO = 1.15;
 
+const SIDE_ZONE = 0.22;
+const SIDE_DY_THRESHOLD = 10;
+
 interface Props {
   uri: string;
-  posterUri?: string;
-  onOpenExternal?: () => void;
+  fullscreen: boolean;
+  onEnterFullscreen?: () => void;
+  onExitFullscreen: () => void;
+  startAt?: number;
   title?: string;
   onPrevVideo?: () => void;
   onNextVideo?: () => void;
   hasPrev?: boolean;
   hasNext?: boolean;
-  playlist?: PlaybackItem[];
-  playlistIndex?: number;
-  onSelectIndex?: (index: number) => void;
 }
 
 export const VideoPlayerView: React.FC<Props> = ({
@@ -47,18 +49,18 @@ export const VideoPlayerView: React.FC<Props> = ({
   onNextVideo,
   hasPrev,
   hasNext,
-  playlist,
-  playlistIndex = 0,
-  onSelectIndex,
+  fullscreen,
+  onEnterFullscreen,
+  onExitFullscreen,
+  startAt = 0,
 }) => {
-  const router = useRouter();
-
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
   const [showControls, setShowControls] = useState(true);
-  const [position, setPosition] = useState(0);
+  const [position, setPosition] = useState(startAt);
   const [duration, setDuration] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [playbackFailed, setPlaybackFailed] = useState(false);
   const [isSeeking, setIsSeeking] = useState(false);
   const [showSkipHint, setShowSkipHint] = useState<"back" | "fwd" | null>(null);
   const [scrubOverlay, setScrubOverlay] = useState<{
@@ -67,41 +69,44 @@ export const VideoPlayerView: React.FC<Props> = ({
   } | null>(null);
   const [playbackRate, setPlaybackRate] = useState(1);
 
+  const [brightness, setBrightness] = useState(1);
+  const [sideHud, setSideHud] = useState<{ kind: "volume" | "brightness"; value: number } | null>(null);
+
   const hideControlsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const durationPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const skipHintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const singleTapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const positionRef = useRef(0);
+  const positionRef = useRef(startAt);
   const durationRef = useRef(0);
   const isSeekingRef = useRef(false);
-  const containerWidthRef = useRef(SCREEN_WIDTH);
+  const containerWidthRef = useRef(1);
+  const containerHeightRef = useRef(1);
   const lastTapRef = useRef<{ time: number; x: number } | null>(null);
   const scrubActiveRef = useRef(false);
+  const sideActiveRef = useRef<"volume" | "brightness" | null>(null);
+  const sideStartRef = useRef(0);
+  const volumeRef = useRef(1);
+  const brightnessRef = useRef(1);
   const scrubStartPosRef = useRef(0);
   const scrubTargetRef = useRef(0);
   const grantXRef = useRef(0);
   const focusedRef = useRef(false);
   const mutedRef = useRef(false);
 
-  const expoPlayer = useVideoPlayer(uri, (player: any) => {
+  const fullscreenRef = useRef(fullscreen);
+  const landscapeCooldownUntil = useRef(0);
+  const { width, height } = useWindowDimensions();
+
+  const expoPlayer = useVideoPlayer(uri, (player) => {
     player.loop = false;
     // Expo disables timeUpdate events until a positive interval is set (seconds).
     player.timeUpdateEventInterval = 0.25;
   });
 
-  // useVideoPlayer recreates the player when uri changes. Do not replace/play
-  // again asynchronously: a hidden playlist remount must stay paused.
   useFocusEffect(useCallback(() => {
     focusedRef.current = true;
-    expoPlayer.muted = mutedRef.current || !!getPlaybackSession();
-    const resume = takePlaybackResume(uri);
-    if (resume) {
-      expoPlayer.currentTime = resume.position;
-      positionRef.current = resume.position;
-      setPosition(resume.position);
-    }
-    if (!getPlaybackSession()) expoPlayer.play();
+    expoPlayer.muted = mutedRef.current;
+    expoPlayer.play();
     return () => {
       focusedRef.current = false;
       try {
@@ -124,66 +129,45 @@ export const VideoPlayerView: React.FC<Props> = ({
   }, [isSeeking]);
 
   useEffect(() => {
-    if (!expoPlayer) return;
-    durationPollRef.current = setInterval(() => {
-      try {
-        const d = expoPlayer.duration;
-        if (d && d > 0 && isFinite(d)) {
-          setDuration(d);
-          if (durationPollRef.current) {
-            clearInterval(durationPollRef.current);
-            durationPollRef.current = null;
-          }
+    setPosition(startAt);
+    setDuration(0);
+    setShowControls(true);
+    setScrubOverlay(null);
+    setIsSeeking(false);
+    let pendingSeek = startAt;
+    const updateStatus = (status: typeof expoPlayer.status) => {
+      setIsLoading(status === "idle" || status === "loading");
+      setPlaybackFailed(status === "error");
+      if (status === "readyToPlay") {
+        setDuration(expoPlayer.duration);
+        if (pendingSeek > 0) {
+          expoPlayer.currentTime = pendingSeek;
+          pendingSeek = 0;
         }
-      } catch {
-        // ignore
-      }
-    }, 250);
-    return () => {
-      if (durationPollRef.current) {
-        clearInterval(durationPollRef.current);
-        durationPollRef.current = null;
       }
     };
-  }, [expoPlayer]);
-
-  useEffect(() => {
-    if (!expoPlayer) return;
-    const timeSub = expoPlayer.addListener("timeUpdate", (event: any) => {
-      if (!isSeekingRef.current) {
-        setPosition(event.currentTime || 0);
-      }
-      const d = event.duration || expoPlayer.duration;
-      if (d && d > 0 && isFinite(d)) setDuration(d);
-      setIsLoading(false);
+    const statusSub = expoPlayer.addListener("statusChange", ({ status }) => updateStatus(status));
+    const timeSub = expoPlayer.addListener("timeUpdate", ({ currentTime }) => {
+      if (!isSeekingRef.current) setPosition(currentTime);
     });
-    const statusSub = expoPlayer.addListener("statusChange", (status: any) => {
-      const statusStr = typeof status === "string" ? status : status?.status;
-      if (statusStr === "readyToPlay") {
-        setIsLoading(false);
-        try {
-          const d = expoPlayer.duration;
-          if (d && d > 0 && isFinite(d)) setDuration(d);
-        } catch {
-          // ignore
-        }
-      }
-    });
-    const playingSub = expoPlayer.addListener("playingChange", (event: any) => {
-      if (event.isPlaying && (!focusedRef.current || getPlaybackSession())) {
+    const sourceSub = expoPlayer.addListener("sourceLoad", ({ duration }) => setDuration(duration));
+    const playingSub = expoPlayer.addListener("playingChange", ({ isPlaying }) => {
+      if (isPlaying && !focusedRef.current) {
         expoPlayer.muted = true;
         expoPlayer.pause();
-        setIsPlaying(false);
         return;
       }
-      setIsPlaying(event.isPlaying);
+      setIsPlaying(isPlaying);
     });
+    updateStatus(expoPlayer.status);
+    setIsPlaying(expoPlayer.playing);
     return () => {
-      timeSub?.remove();
-      statusSub?.remove();
-      playingSub?.remove();
+      statusSub.remove();
+      timeSub.remove();
+      sourceSub.remove();
+      playingSub.remove();
     };
-  }, [expoPlayer]);
+  }, [expoPlayer, uri, startAt]);
 
   const resetHideTimer = useCallback(() => {
     if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current);
@@ -230,7 +214,7 @@ export const VideoPlayerView: React.FC<Props> = ({
   );
 
   const handlePlayPause = useCallback(() => {
-    if (!expoPlayer || !focusedRef.current || getPlaybackSession()) return;
+    if (!focusedRef.current) return;
     if (expoPlayer.playing) expoPlayer.pause();
     else expoPlayer.play();
     resetHideTimer();
@@ -267,7 +251,7 @@ export const VideoPlayerView: React.FC<Props> = ({
     const next = !isMuted;
     mutedRef.current = next;
     setIsMuted(next);
-    if (expoPlayer) expoPlayer.muted = next || !focusedRef.current || !!getPlaybackSession();
+    if (expoPlayer) expoPlayer.muted = next || !focusedRef.current;
   };
 
   const handleCycleSpeed = () => {
@@ -301,71 +285,59 @@ export const VideoPlayerView: React.FC<Props> = ({
     resetHideTimer();
   };
 
-  const handleFullscreen = useCallback(() => {
-    if (!focusedRef.current || getPlaybackSession()) return;
-    const items =
-      playlist && playlist.length > 0 ? playlist : [{ uri, title: title || "Video" }];
-    const index = Math.max(0, Math.min(items.length - 1, playlistIndex));
-    const startAt = positionRef.current;
-    if (expoPlayer) {
-      try {
-        expoPlayer.muted = true;
-        expoPlayer.pause();
-      } catch {
-        // ignore
-      }
-    }
-    setPlaybackSession({
-      items,
-      index,
-      startAt,
-      muted: isMuted,
-      rate: playbackRate,
-      onIndexChange: onSelectIndex,
-    });
-    router.push({
-      pathname: "/fullscreen-video",
-      params: {
-        uri: items[index]?.uri || uri,
-        title: items[index]?.title || title || "Video",
-        startAt: String(startAt),
-      },
-    } as any);
-  }, [
-    expoPlayer,
-    isMuted,
-    onSelectIndex,
-    playbackRate,
-    playlist,
-    playlistIndex,
-    router,
-    title,
-    uri,
-  ]);
-
-  const openingFs = useRef(false);
   useEffect(() => {
-    const openIfLandscape = (width: number, height: number) => {
-      if (shouldIgnoreLandscapeOpen()) {
-        if (width <= height) openingFs.current = false;
-        return;
+    fullscreenRef.current = fullscreen;
+    setShowControls(true);
+    if (!fullscreen) return;
+    let active = true;
+    void ScreenOrientation.unlockAsync().catch(() => {});
+    Brightness?.getBrightnessAsync?.().then((value) => {
+      if (active && Number.isFinite(value)) {
+        brightnessRef.current = value;
+        setBrightness(value);
       }
-      if (openingFs.current && width <= height) {
-        openingFs.current = false;
-        return;
-      }
-      if (openingFs.current) return;
-      if (width <= height) return;
-      openingFs.current = true;
-      handleFullscreen();
-    };
-    const sub = Dimensions.addEventListener("change", ({ window }) => {
-      openIfLandscape(window.width, window.height);
-    });
+    }).catch(() => {});
     return () => {
-      sub.remove();
+      active = false;
+      landscapeCooldownUntil.current = Date.now() + 900;
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
     };
-  }, [handleFullscreen]);
+  }, [fullscreen]);
+
+  useEffect(() => {
+    if (!fullscreen && focusedRef.current && width > height && Date.now() >= landscapeCooldownUntil.current) {
+      onEnterFullscreen?.();
+    }
+  }, [fullscreen, width, height, onEnterFullscreen]);
+
+  const applyVolume = useCallback(
+    (next: number) => {
+      const clamped = Math.max(0, Math.min(1, next));
+      volumeRef.current = clamped;
+      if (expoPlayer) {
+        try {
+          expoPlayer.volume = clamped;
+          expoPlayer.muted = clamped <= 0.001;
+          mutedRef.current = clamped <= 0.001;
+          setIsMuted(mutedRef.current);
+        } catch {
+          // ignore
+        }
+      }
+      setSideHud({ kind: "volume", value: clamped });
+    },
+    [expoPlayer]
+  );
+
+  const applyBrightness = useCallback((next: number) => {
+    const clamped = Math.max(0.05, Math.min(1, next));
+    brightnessRef.current = clamped;
+    setBrightness(clamped);
+    if (Brightness?.setBrightnessAsync) {
+      Brightness.setBrightnessAsync(clamped).catch(() => {});
+    }
+    setSideHud({ kind: "brightness", value: clamped });
+  }, []);
 
   const handleSurfaceTap = useCallback(
     (x: number) => {
@@ -406,32 +378,62 @@ export const VideoPlayerView: React.FC<Props> = ({
   const seekAbsoluteRef = useRef(seekAbsolute);
   const handleSurfaceTapRef = useRef(handleSurfaceTap);
   const resetHideTimerRef = useRef(resetHideTimer);
+  const applyVolumeRef = useRef(applyVolume);
+  const applyBrightnessRef = useRef(applyBrightness);
   useEffect(() => {
     seekAbsoluteRef.current = seekAbsolute;
     handleSurfaceTapRef.current = handleSurfaceTap;
     resetHideTimerRef.current = resetHideTimer;
-  }, [seekAbsolute, handleSurfaceTap, resetHideTimer]);
-
-  const playerHeight = SCREEN_WIDTH * (9 / 16);
+    applyVolumeRef.current = applyVolume;
+    applyBrightnessRef.current = applyBrightness;
+  }, [applyBrightness, applyVolume, handleSurfaceTap, resetHideTimer, seekAbsolute]);
 
   const stablePan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_e, g: PanResponderGestureState) => {
+        const width = Math.max(1, containerWidthRef.current);
+        const x = grantXRef.current;
+        const onSide = x < width * SIDE_ZONE || x > width * (1 - SIDE_ZONE);
+        if (fullscreenRef.current && onSide && Math.abs(g.dy) > SIDE_DY_THRESHOLD && Math.abs(g.dy) > Math.abs(g.dx)) {
+          return true;
+        }
         return Math.abs(g.dx) > SCRUB_DX_THRESHOLD && Math.abs(g.dx) > Math.abs(g.dy) * SCRUB_AXIS_RATIO;
       },
-      onPanResponderTerminationRequest: () => !scrubActiveRef.current,
+      onPanResponderTerminationRequest: () => !scrubActiveRef.current && !sideActiveRef.current,
       onPanResponderGrant: (e: GestureResponderEvent) => {
         scrubActiveRef.current = false;
+        sideActiveRef.current = null;
         scrubStartPosRef.current = positionRef.current;
         scrubTargetRef.current = positionRef.current;
         grantXRef.current = e.nativeEvent.locationX ?? 0;
       },
       onPanResponderMove: (_e, g: PanResponderGestureState) => {
+        const width = Math.max(1, containerWidthRef.current);
+        const height = Math.max(1, containerHeightRef.current);
+        const x = grantXRef.current;
+        const onLeft = x < width * SIDE_ZONE;
+        const onRight = x > width * (1 - SIDE_ZONE);
+        const vertical = Math.abs(g.dy) > SIDE_DY_THRESHOLD && Math.abs(g.dy) > Math.abs(g.dx);
+        if (fullscreenRef.current && (onLeft || onRight) && (vertical || sideActiveRef.current)) {
+          if (!sideActiveRef.current) {
+            sideActiveRef.current = onLeft ? "brightness" : "volume";
+            sideStartRef.current = onLeft ? brightnessRef.current : volumeRef.current;
+            if (singleTapTimer.current) {
+              clearTimeout(singleTapTimer.current);
+              singleTapTimer.current = null;
+            }
+            lastTapRef.current = null;
+          }
+          const delta = -g.dy / height;
+          const next = sideStartRef.current + delta;
+          if (sideActiveRef.current === "volume") applyVolumeRef.current(next);
+          else applyBrightnessRef.current(next);
+          return;
+        }
         const horizontal =
           Math.abs(g.dx) > SCRUB_DX_THRESHOLD && Math.abs(g.dx) > Math.abs(g.dy) * SCRUB_AXIS_RATIO;
         if (!horizontal && !scrubActiveRef.current) return;
-        const width = Math.max(1, containerWidthRef.current);
         const d = durationRef.current;
         const windowSec = d > 0 ? d : 30;
         const delta = (g.dx / width) * windowSec;
@@ -454,6 +456,12 @@ export const VideoPlayerView: React.FC<Props> = ({
         setScrubOverlay({ delta: target - scrubStartPosRef.current, target });
       },
       onPanResponderRelease: (e: GestureResponderEvent) => {
+        if (sideActiveRef.current) {
+          sideActiveRef.current = null;
+          setSideHud(null);
+          resetHideTimerRef.current();
+          return;
+        }
         if (scrubActiveRef.current) {
           const target = scrubTargetRef.current;
           scrubActiveRef.current = false;
@@ -468,6 +476,10 @@ export const VideoPlayerView: React.FC<Props> = ({
         handleSurfaceTapRef.current(x);
       },
       onPanResponderTerminate: () => {
+        if (sideActiveRef.current) {
+          sideActiveRef.current = null;
+          setSideHud(null);
+        }
         if (scrubActiveRef.current) {
           scrubActiveRef.current = false;
           setScrubOverlay(null);
@@ -479,12 +491,16 @@ export const VideoPlayerView: React.FC<Props> = ({
     })
   ).current;
 
+  const dim = fullscreen && !Brightness?.setBrightnessAsync ? 1 - brightness : 0;
+
   return (
     <View
-      style={[styles.container, { width: SCREEN_WIDTH, height: playerHeight }]}
+      style={[styles.container, fullscreen ? styles.fullscreen : styles.inline]}
       onLayout={(e) => {
         const w = e.nativeEvent.layout.width;
+        const h = e.nativeEvent.layout.height;
         if (w > 0) containerWidthRef.current = w;
+        if (h > 0) containerHeightRef.current = h;
       }}
     >
       <VideoView
@@ -494,6 +510,9 @@ export const VideoPlayerView: React.FC<Props> = ({
         nativeControls={false}
         pointerEvents="none"
       />
+      {dim > 0.02 ? (
+        <View pointerEvents="none" style={[styles.dim, { opacity: Math.min(0.72, dim) }]} />
+      ) : null}
       <View style={styles.gestureLayer} {...stablePan.panHandlers} />
       <YoutubePlayerOverlay
         visible={showControls}
@@ -510,7 +529,11 @@ export const VideoPlayerView: React.FC<Props> = ({
         onPlayPause={handlePlayPause}
         onSkip={handleSkip}
         onMute={handleMuteToggle}
-        onFullscreen={handleFullscreen}
+        fullscreen={fullscreen}
+        sideHud={fullscreen ? sideHud : null}
+        playbackFailed={playbackFailed}
+        onFullscreen={onEnterFullscreen}
+        onBack={onExitFullscreen}
         onCycleSpeed={handleCycleSpeed}
         onPrevVideo={onPrevVideo}
         onNextVideo={onNextVideo}
@@ -531,6 +554,13 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
     overflow: "hidden",
+  },
+  fullscreen: { flex: 1, width: "100%" },
+  inline: { width: "100%", aspectRatio: 16 / 9 },
+  dim: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "#000000",
+    zIndex: 2,
   },
   media: {
     width: "100%",
