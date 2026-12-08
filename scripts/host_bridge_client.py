@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -28,6 +29,7 @@ DISCONNECT_ERRNOS = {
 
 _CACHED_BASE_URL = None
 _CACHED_BASE_URL_EXPIRES = 0.0
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def is_bridge_disabled():
@@ -87,29 +89,46 @@ def get_candidate_base_urls():
     return deduped
 
 
-def _open_bridge(path_and_query, timeout=5.0):
+def _open_bridge(path_and_query, timeout=5.0, retries=2):
     global _CACHED_BASE_URL, _CACHED_BASE_URL_EXPIRES
     candidates = get_candidate_base_urls()
     if not candidates:
         return False, 0, b""
 
-    headers = {"X-Bridge-Token": get_bridge_token()}
-    for base in candidates:
-        req = urllib.request.Request(f"{base}{path_and_query}", headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+    headers = {"X-Bridge-Token": get_bridge_token(), "Connection": "close"}
+    last_err = None
+    max_rounds = max(1, 1 + retries)
+
+    for attempt in range(max_rounds):
+        round_started = time.monotonic()
+        for base in candidates:
+            req = urllib.request.Request(f"{base}{path_and_query}", headers=headers, method="GET")
+            try:
+                with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+                    _CACHED_BASE_URL = base
+                    _CACHED_BASE_URL_EXPIRES = time.time() + 30.0
+                    return True, resp.status, resp.read()
+            except urllib.error.HTTPError as http_err:
                 _CACHED_BASE_URL = base
                 _CACHED_BASE_URL_EXPIRES = time.time() + 30.0
-                return True, resp.status, resp.read()
-        except urllib.error.HTTPError as http_err:
-            _CACHED_BASE_URL = base
-            _CACHED_BASE_URL_EXPIRES = time.time() + 30.0
-            body = http_err.read() if hasattr(http_err, "read") else b""
-            return True, http_err.code, body
-        except Exception:
-            if _CACHED_BASE_URL == base:
-                _CACHED_BASE_URL = None
-            continue
+                body = http_err.read() if hasattr(http_err, "read") else b""
+                return True, http_err.code, body
+            except Exception as err:
+                last_err = err
+                if _CACHED_BASE_URL == base:
+                    _CACHED_BASE_URL = None
+                continue
+
+        # Retry quickly only on fast connection/relay resets (not after a full walk timeout)
+        elapsed = time.monotonic() - round_started
+        if attempt + 1 < max_rounds and elapsed < min(10.0, max(1.0, timeout * 0.6)):
+            time.sleep(0.25 * (attempt + 1))
+        else:
+            break
+
+    if last_err is not None:
+        sys.stderr.write(f"[HostBridgeClient] Bridge unreachable for {path_and_query}: {last_err}\n")
+        sys.stderr.flush()
     return False, 0, b""
 
 

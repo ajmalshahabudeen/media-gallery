@@ -1473,3 +1473,30 @@ Changes:
    - `bun run --cwd mobile lint`: 0 TypeScript errors in all modified/created files (17 pre-existing RN 0.88 / TS 6.0 errors remain in 8 untouched files).
    - Rebuilt `media-gallery-web:latest` via `kiri.exe build` and restarted `media_gallery_app` (`healthy`); flushed stale `redgifs:search:*` keys in `media_gallery_redis` and verified `200 OK` across `/api/health`, `:38480/health`, `suggest`, `gifs`, `creators`, `creator`, `niches`, and `niche`.
 Status: Completed.
+
+
+[2026-12-07] Request 150:
+User reported that the Windows Host Drive Bridge disconnects automatically after some time (`F:\1 — External volume or path not found on server: F:\1 (Windows Host Drive Bridge unreachable — run scripts/start-drive-bridge.bat or run.bat)`), and re-running `scripts/start-drive-bridge.bat` or `run.bat` temporarily restores it.
+Root Causes Diagnosed:
+1. `scripts/start-drive-bridge.bat` launched `bun run scripts/drive-bridge.ts` directly via PowerShell `Start-Process` with no supervisor/watchdog and no Job-Object detachment (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` kills children when the launching terminal/IDE closes), and the Startup shortcut only triggered at user logon (missing recovery after sleep/Modern Standby or process exit).
+2. `scripts/drive-bridge.ts` lacked `req`/`res` `'error'` handlers in `handleFile` (`stream.pipe(res)`), `server.on("clientError" / "error")`, and `uncaughtException` / `unhandledRejection` guards, had no `clearTimeout` cleanup in `statWithTimeout`, used a tight `1200ms` stat timeout for cold USB HDD spin-ups, and left default `requestTimeout` enabled on streaming/walk endpoints.
+3. `scripts/host_bridge_client.py` and `lib/host-bridge.ts` performed zero retries on transient socket/relay resets, did not bypass proxy environment variables in Python `urllib`, swallowed exception reasons silently, and `app/api/media/file/route.ts` returned `404` instead of `503` when the bridge was unreachable.
+Changes:
+1. Hardened Host Bridge Server (`scripts/drive-bridge.ts`):
+   - Added `req`/`res` `'error'` listeners in `handleFile`, `server.on("clientError" / "error")`, `uncaughtException`/`unhandledRejection` logging handlers, `server.requestTimeout = 0`, cleared `statWithTimeout` timers (`1800ms` for `/drives` probing, `3500ms` for targeted path/walk stats), and `supervised` / `uptimeSec` fields on `/health`.
+2. Self-Healing Bridge Supervisor (`scripts/drive-bridge-supervisor.ts`):
+   - Built Node/Bun-compatible watchdog supervisor polling `http://127.0.0.1:38481/health` via proxy-free `node:http` every 10s, detecting sleep/resume clock jumps, rotating stdout/stderr logs at 2 MB, killing wedged bridge processes after 3 failed health probes, and auto-restarting with bounded backoff (`500ms` to `5000ms`).
+3. Detached Launcher & Auto-Heal Persistence (`scripts/start-drive-bridge.bat`, `scripts/stop-drive-bridge.bat`):
+   - Updated `start-drive-bridge.bat` to bypass system/env proxies during health checks, clean up stale/unsupervised bridge PIDs, launch `drive-bridge-supervisor.ts` detached via WMI `Win32_Process.Create` (`ShowWindow = 0`), generate silent `ensure-drive-bridge.vbs` (direct `WinHttp` check + hidden `cmd.exe /c`), and register both the Startup shortcut and user-level Scheduled Task `MediaGalleryDriveBridge` (logon + 5-minute check).
+   - Updated `stop-drive-bridge.bat` to unregister `MediaGalleryDriveBridge` and stop supervisor before child bridge.
+4. Client Retry Resilience & Diagnostics (`scripts/host_bridge_client.py`, `lib/host-bridge.ts`, `app/api/media/file/route.ts`, `app/api/media/folders/route.ts`):
+   - Added proxy-free `_DIRECT_OPENER`, fast-reset retries (`retries=2`), and stderr error logging in `scripts/host_bridge_client.py`.
+   - Added idempotent `GET`/`HEAD` fast-reset retry and `4000ms` default `bridgeStat` timeout in `lib/host-bridge.ts`, plus HTTP `503` reporting when the bridge is unreachable in `app/api/media/file/route.ts`.
+5. Tests & Docs (`scripts/drive-bridge.test.ts`, `scripts/docs.md`, `lib/docs.md`, `app/api/docs.md`):
+   - Added 3 unit tests for supervisor backoff, failure reset, and log rotation; updated `docs.md` across `scripts/`, `lib/`, and `app/api/`.
+Verification:
+- `bun test`: 68 pass, 0 fail across 14 files (241 expect() calls).
+- `python -m py_compile scripts/host_bridge_client.py scripts/scanner.py scripts/preview_generator.py`: exited 0.
+- `bun run lint` & `bun run build`: 0 errors, 41/41 Next.js routes compiled cleanly.
+- Verified live supervisor auto-restart, `ensure-drive-bridge.vbs` silent recovery, Scheduled Task `MediaGalleryDriveBridge` (`Ready`), `kiri.exe build` + `docker compose up -d` (`media_gallery_app` healthy), and container `python3 /app/scripts/scanner.py "F:\1"` scanning 2,323 files across 15 folders via `host.docker.internal:38481`.
+Status: Completed.

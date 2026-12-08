@@ -67,8 +67,9 @@ async function authorizeFile(request: NextRequest): Promise<FileMeta | NextRespo
     return NextResponse.json({ error: "Access denied to this file" }, { status: 403 });
   }
 
+  let bridgeUnreachable = false;
   if (shouldUseHostBridgeForPath(filePathParam)) {
-    const st = await bridgeStat(filePathParam, 2500);
+    const st = await bridgeStat(filePathParam, 4000);
     if (st.reachable) {
       if (st.offline) {
         return NextResponse.json(
@@ -94,6 +95,7 @@ async function authorizeFile(request: NextRequest): Promise<FileMeta | NextRespo
         contentType: getMediaMimeType(targetName),
       };
     }
+    bridgeUnreachable = true;
   }
 
   const resolvedPath = resolveServerPath(filePathParam);
@@ -101,9 +103,14 @@ async function authorizeFile(request: NextRequest): Promise<FileMeta | NextRespo
   try {
     stat = await fs.promises.stat(resolvedPath);
   } catch (err) {
-    if (isDisconnectErrno(err)) {
+    if (isDisconnectErrno(err) || bridgeUnreachable) {
       return NextResponse.json(
-        { error: "External drive is temporarily disconnected.", offline: true },
+        {
+          error: bridgeUnreachable
+            ? "Windows Host Drive Bridge is unreachable — run scripts/start-drive-bridge.bat or run.bat."
+            : "External drive is temporarily disconnected.",
+          offline: true,
+        },
         { status: 503, headers: { "Retry-After": "3" } }
       );
     }

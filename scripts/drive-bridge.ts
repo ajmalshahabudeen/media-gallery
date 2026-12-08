@@ -30,7 +30,9 @@ loadEnvFileDefaults(path.resolve(process.cwd(), ".env"));
 const BRIDGE_HOST = "127.0.0.1";
 const BRIDGE_PORT = Number(process.env.HOST_BRIDGE_PORT || DEFAULT_HOST_BRIDGE_PORT);
 const BRIDGE_TOKEN = process.env.HOST_BRIDGE_TOKEN || DEFAULT_HOST_BRIDGE_TOKEN;
-const DRIVE_STAT_TIMEOUT_MS = 1200;
+const DRIVE_ROOT_PROBE_TIMEOUT_MS = 1800;
+const DRIVE_STAT_TIMEOUT_MS = 3500;
+const IS_SUPERVISED = process.env.HOST_BRIDGE_SUPERVISED === "1";
 
 interface WalkFileItem {
   id: string;
@@ -45,7 +47,7 @@ interface WalkFileItem {
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  if (res.headersSent) return;
+  if (res.headersSent || res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -68,19 +70,26 @@ function isAuthorizedRequest(req: http.IncomingMessage): boolean {
 }
 
 async function statWithTimeout(targetPath: string, timeoutMs = DRIVE_STAT_TIMEOUT_MS): Promise<fs.Stats> {
-  return await Promise.race([
-    fs.promises.stat(targetPath),
-    new Promise<never>((_, reject) => {
-      const err = new Error(`Timed out accessing ${targetPath}`) as NodeJS.ErrnoException;
-      err.code = "ETIMEDOUT";
-      setTimeout(() => reject(err), timeoutMs);
-    }),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fs.promises.stat(targetPath),
+      new Promise<never>((_, reject) => {
+        const err = new Error(`Timed out accessing ${targetPath}`) as NodeJS.ErrnoException;
+        err.code = "ETIMEDOUT";
+        timer = setTimeout(() => reject(err), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
-async function isDriveRootOnline(driveRoot: string): Promise<boolean> {
+async function isDriveRootOnline(driveRoot: string, timeoutMs = DRIVE_STAT_TIMEOUT_MS): Promise<boolean> {
   try {
-    await statWithTimeout(driveRoot, DRIVE_STAT_TIMEOUT_MS);
+    await statWithTimeout(driveRoot, timeoutMs);
     return true;
   } catch {
     return false;
@@ -101,7 +110,7 @@ async function handleDrives(res: http.ServerResponse): Promise<void> {
   const checks = await Promise.all(
     letters.map(async (letter) => {
       const basePath = `${letter}:\\`;
-      const online = await isDriveRootOnline(basePath);
+      const online = await isDriveRootOnline(basePath, DRIVE_ROOT_PROBE_TIMEOUT_MS);
       if (!online) return null;
       return {
         id: letter.toLowerCase(),
@@ -295,7 +304,7 @@ async function handleWalk(url: URL, res: http.ServerResponse): Promise<void> {
         if (!MEDIA_EXTENSIONS.has(ext)) continue;
 
         try {
-          const st = await fs.promises.stat(fullEntryPath);
+          const st = await statWithTimeout(fullEntryPath, DRIVE_STAT_TIMEOUT_MS);
           const mediaType = classifyMediaExtension(ext);
           const mime = getMediaMimeType(entry.name);
           const mtimeSec = st.mtimeMs / 1000;
@@ -421,10 +430,12 @@ async function handleFile(req: http.IncomingMessage, url: URL, res: http.ServerR
     }
   };
   req.on("close", cleanup);
+  req.on("error", cleanup);
   res.on("close", cleanup);
+  res.on("error", cleanup);
   stream.on("error", () => {
     cleanup();
-    if (!res.writableEnded) {
+    if (!res.writableEnded && !res.destroyed) {
       res.destroy();
     }
   });
@@ -499,7 +510,13 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${BRIDGE_HOST}:${BRIDGE_PORT}`);
 
     if (req.method === "GET" && url.pathname === "/health") {
-      sendJson(res, 200, { ok: true, service: "media-gallery-drive-bridge", pid: process.pid });
+      sendJson(res, 200, {
+        ok: true,
+        service: "media-gallery-drive-bridge",
+        pid: process.pid,
+        supervised: IS_SUPERVISED,
+        uptimeSec: Math.floor(process.uptime()),
+      });
       return;
     }
 
@@ -527,12 +544,44 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : "Internal bridge error";
-    sendJson(res, 500, { error: message });
+    if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+      sendJson(res, 500, { error: message });
+    } else if (!res.destroyed && !res.writableEnded) {
+      res.destroy();
+    }
   }
 });
 
+// Keep streaming video downloads and large directory walks from hitting default HTTP request timeouts
+server.requestTimeout = 0;
+server.headersTimeout = 30_000;
+server.keepAliveTimeout = 15_000;
+
+server.on("clientError", (_err, socket) => {
+  if (socket && !socket.destroyed) {
+    socket.destroy();
+  }
+});
+
+server.on("error", (err) => {
+  console.error("[DriveBridge] HTTP server error:", err);
+  if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") {
+    process.exit(1);
+  }
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[DriveBridge] Uncaught exception (kept alive):", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[DriveBridge] Unhandled rejection (kept alive):", reason);
+});
+
 server.listen(BRIDGE_PORT, BRIDGE_HOST, () => {
-  console.log(`[DriveBridge] Listening on http://${BRIDGE_HOST}:${BRIDGE_PORT} (PID ${process.pid})`);
+  console.log(
+    `[DriveBridge] Listening on http://${BRIDGE_HOST}:${BRIDGE_PORT} (PID ${process.pid}, supervised=${IS_SUPERVISED})`
+  );
 });
 
 process.on("SIGINT", () => {

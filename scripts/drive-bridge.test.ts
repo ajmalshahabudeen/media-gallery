@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "bun:test";
 import {
   classifyMediaExtension,
@@ -5,6 +8,11 @@ import {
   parseBridgeTargetPath,
   shouldSkipWalkDirectory,
 } from "./drive-bridge-utils";
+import {
+  appendCappedLog,
+  computeRestartBackoffMs,
+  shouldResetFailureCounter,
+} from "./drive-bridge-supervisor";
 
 describe("Drive Bridge Path Validation", () => {
   it("normalizes native Windows paths across forward and backward slashes", () => {
@@ -75,5 +83,36 @@ describe("Drive Bridge Helpers", () => {
     expect(isDisconnectError({ code: "ETIMEDOUT" })).toBe(true);
     expect(isDisconnectError({ code: "ENOENT" })).toBe(false);
     expect(isDisconnectError(null)).toBe(false);
+  });
+});
+
+describe("Drive Bridge Supervisor Helpers", () => {
+  it("computes bounded exponential restart backoff capped at 5000ms", () => {
+    expect(computeRestartBackoffMs(0)).toBe(500);
+    expect(computeRestartBackoffMs(1)).toBe(1000);
+    expect(computeRestartBackoffMs(2)).toBe(2000);
+    expect(computeRestartBackoffMs(3)).toBe(4000);
+    expect(computeRestartBackoffMs(4)).toBe(5000);
+    expect(computeRestartBackoffMs(12)).toBe(5000);
+  });
+
+  it("resets consecutive failure counter after 30s of healthy uptime", () => {
+    const start = 1_000_000;
+    expect(shouldResetFailureCounter(start, start + 10_000)).toBe(false);
+    expect(shouldResetFailureCounter(start, start + 30_000)).toBe(true);
+  });
+
+  it("rotates log files once maxBytes is reached", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-sup-test-"));
+    const logPath = path.join(tmpDir, "bridge.log");
+    try {
+      appendCappedLog(logPath, "1234567890", 10);
+      expect(fs.readFileSync(logPath, "utf8")).toBe("1234567890");
+      appendCappedLog(logPath, "next", 10);
+      expect(fs.readFileSync(logPath, "utf8")).toBe("next");
+      expect(fs.readFileSync(`${logPath}.1`, "utf8")).toBe("1234567890");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

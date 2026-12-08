@@ -53,7 +53,7 @@ export async function POST(request: NextRequest) {
 
     let folderReady = false;
     if (shouldUseHostBridgeForPath(targetPath)) {
-      const st = await bridgeStat(targetPath, 2500);
+      const st = await bridgeStat(targetPath);
       if (st.reachable) {
         if (st.offline) {
           return NextResponse.json(

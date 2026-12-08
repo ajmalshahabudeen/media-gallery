@@ -88,56 +88,70 @@ function getBridgeToken(): string {
 /**
  * Execute an HTTP request against the first reachable Windows Host Drive Bridge URL.
  * Only bounds the initial response headers with `connectTimeoutMs` so long video streams aren't cut off.
+ * Retries idempotent GET/HEAD requests briefly on fast socket/relay resets.
  */
 async function bridgeFetch(
   pathAndQuery: string,
   init: RequestInit = {},
-  connectTimeoutMs = 4000
+  connectTimeoutMs = 4000,
+  retries = 1
 ): Promise<{ reachable: boolean; response?: Response }> {
   const candidates = getBridgeCandidateUrls();
   if (candidates.length === 0) return { reachable: false };
 
   const headers = new Headers(init.headers);
   headers.set("X-Bridge-Token", getBridgeToken());
+  const method = (init.method || "GET").toUpperCase();
+  const maxAttempts = method === "GET" || method === "HEAD" ? 1 + Math.max(0, retries) : 1;
 
-  for (const baseUrl of candidates) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), connectTimeoutMs);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const roundStartedAt = Date.now();
+    for (const baseUrl of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), connectTimeoutMs);
 
-    const externalSignal = init.signal;
-    const onExternalAbort = () => controller.abort();
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        clearTimeout(timer);
-        return { reachable: false };
+      const externalSignal = init.signal;
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          clearTimeout(timer);
+          return { reachable: false };
+        }
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
-      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+
+      try {
+        const response = await fetch(`${baseUrl}${pathAndQuery}`, {
+          ...init,
+          headers,
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+        cachedActiveBridgeUrl = { url: baseUrl, expiresAt: Date.now() + 30_000 };
+        return { reachable: true, response };
+      } catch {
+        clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+        if (cachedActiveBridgeUrl?.url === baseUrl) {
+          cachedActiveBridgeUrl = null;
+        }
+        if (externalSignal?.aborted) {
+          return { reachable: false };
+        }
+      }
     }
 
-    try {
-      const response = await fetch(`${baseUrl}${pathAndQuery}`, {
-        ...init,
-        headers,
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      clearTimeout(timer);
-      if (externalSignal) {
-        externalSignal.removeEventListener("abort", onExternalAbort);
-      }
-      cachedActiveBridgeUrl = { url: baseUrl, expiresAt: Date.now() + 30_000 };
-      return { reachable: true, response };
-    } catch {
-      clearTimeout(timer);
-      if (externalSignal) {
-        externalSignal.removeEventListener("abort", onExternalAbort);
-      }
-      if (cachedActiveBridgeUrl?.url === baseUrl) {
-        cachedActiveBridgeUrl = null;
-      }
-      if (externalSignal?.aborted) {
-        return { reachable: false };
-      }
+    const roundElapsed = Date.now() - roundStartedAt;
+    if (attempt + 1 < maxAttempts && roundElapsed < Math.max(1500, connectTimeoutMs * 0.75)) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    } else {
+      break;
     }
   }
 
@@ -156,7 +170,7 @@ export async function bridgeGetDrives(): Promise<BridgeDriveInfo[] | null> {
   }
 }
 
-export async function bridgeStat(targetPath: string, timeoutMs = 2500): Promise<BridgeStatResult> {
+export async function bridgeStat(targetPath: string, timeoutMs = 4000): Promise<BridgeStatResult> {
   const res = await bridgeFetch(
     `/stat?path=${encodeURIComponent(targetPath)}`,
     { method: "GET" },
